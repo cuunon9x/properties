@@ -48,11 +48,20 @@ function stubIntersectionObserver() {
 beforeEach(() => {
   stubMatchMedia();
   stubIntersectionObserver();
+  // Keep the fake clock running monotonically across tests in this
+  // file: Motion's animation loop tracks time via performance.now(),
+  // and toggling fake timers off/on between tests makes it jump
+  // backward, which stalls the loop so the photo scale never
+  // updates in later tests. (Fake timers are per-file in Vitest,
+  // so this does not leak into logic.test.ts.)
+  vi.useFakeTimers();
 });
 
 afterEach(() => {
   cleanup();
-  vi.useRealTimers();
+  // Do NOT call vi.useRealTimers() here (see beforeEach): restoring
+  // real timers between tests breaks Motion's animation loop for
+  // the next test. Tests that need real timers use them explicitly.
 });
 
 /** The scene ids currently rendered inside the locked stage. */
@@ -79,6 +88,24 @@ async function waitLeg(ms: number): Promise<void> {
   await act(async () => {
     await vi.advanceTimersByTimeAsync(ms);
   });
+}
+
+/**
+ * Advance fake time in small steps, so Motion's rAF-driven animation
+ * loop progresses. A single large jump does not drive the imperative
+ * animation in jsdom (the scale stays at 1), while 100ms steps let
+ * it run to the peak — in a real browser rAF fires at 60fps, so this
+ * is a test-harness artifact, not a product behaviour. Use this
+ * wherever the test reads the photo's live scale.
+ */
+async function advanceMs(ms: number): Promise<void> {
+  const step = 100;
+  let remaining = ms;
+  while (remaining > 0) {
+    const n = Math.min(step, remaining);
+    await waitLeg(n);
+    remaining -= n;
+  }
 }
 
 describe('SARAB app', () => {
@@ -178,6 +205,118 @@ describe('SARAB app', () => {
     expect(landedScenes(container)).toEqual(['pool']);
     expect(photoImg().getAttribute('src')).toContain('pool-deck.webp');
     expect(container.querySelectorAll('#flight .photo-img').length).toBe(1);
+  });
+
+  it('the drone zoom actually runs: the photo scale passes 1.5 mid-flight and settles to 1', async () => {
+    // Regression test for the bug that shipped: the scale keyframes
+    // were configured (1 → 2.2 → 1) but never rendered in a real
+    // Chrome — the photo was never caught above 1.2x, so the
+    // midpoint swap was an unmasked hard cut. The zoom is now driven
+    // imperatively (photoControls.start at every leg start), so the
+    // scale must provably change during the flight. Read it off the
+    // element's inline transform: mid fly-in it is deeply zoomed,
+    // and after landing it is back at 1.
+    vi.useFakeTimers();
+    const { container } = render(<App />);
+    const stage = container.querySelector('#flight') as HTMLElement;
+    const photo = () => container.querySelector('#flight .photo') as HTMLElement;
+    const scaleOf = (el: HTMLElement): number => {
+      const m = /scale\(([\d.]+)\)/.exec(el.style.transform);
+      return m ? parseFloat(m[1]) : 1;
+    };
+    expect(scaleOf(photo())).toBe(1);
+    fireEvent.click(stage);
+    // 800ms into the 1800ms leg (before the 900ms pass-through):
+    // the fly-in is nearly at its deep-zoom peak. Advance in small
+    // steps so Motion's rAF loop progresses (see advanceMs).
+    await advanceMs(800);
+    expect(scaleOf(photo())).toBeGreaterThan(1.5);
+    // After the flight lands, the photo settles back to scale 1.
+    await advanceMs(FLIGHT_MS);
+    expect(scaleOf(photo())).toBe(1);
+  });
+
+  it('the living → suite flight flies in deep on BOTH legs — the hallway never sits static at 1x', async () => {
+    // The hallway is a doorway you fly THROUGH, not a room you stop
+    // in. On the user's laptop it sat static at 1x for ~1s (a dark
+    // corridor with a bright slit dead centre) because the zoom did
+    // not render. With the imperative zoom, both legs fly in deep:
+    // leg 0 (living → hallway) and leg 1 (hallway → suite).
+    vi.useFakeTimers();
+    const { container } = render(<App />);
+    const stage = container.querySelector('#flight') as HTMLElement;
+    const photo = () => container.querySelector('#flight .photo') as HTMLElement;
+    const photoImg = () =>
+      container.querySelector('#flight .photo > .photo-img') as HTMLImageElement;
+    const scaleOf = (el: HTMLElement): number => {
+      const m = /scale\(([\d.]+)\)/.exec(el.style.transform);
+      return m ? parseFloat(m[1]) : 1;
+    };
+    const click = () => fireEvent.click(stage);
+    click();
+    await waitLeg(FLIGHT_MS); // pool
+    click(); // "Step inside."
+    await waitLeg(CHAPTER_MS);
+    await waitLeg(FLIGHT_MS); // living
+    expect(landedScenes(container)).toEqual(['living']);
+    click(); // "Further in." — leg 0: living → hallway
+    await advanceMs(400); // mid fly-in of the 1000ms chapter leg
+    expect(scaleOf(photo())).toBeGreaterThan(1.5);
+    await waitLeg(CHAPTER_MS - 400);
+    expect(photoImg().getAttribute('src')).toContain('hallway.webp');
+    // Leg 1: hallway → suite. Mid fly-in of the 1800ms room leg
+    // the zoom is deep again — it restarted at the leg boundary,
+    // it did not stall at 1.
+    await advanceMs(800);
+    expect(scaleOf(photo())).toBeGreaterThan(1.5);
+    await waitLeg(FLIGHT_MS - 800);
+    expect(landedScenes(container)).toEqual(['suites']);
+    expect(photoImg().getAttribute('src')).toContain('master-suite.webp');
+  });
+
+  it('the midpoint swap waits for the incoming photo to decode — no black frame', async () => {
+    // Regression test for the black flash on pool → living: the
+    // living-room photo was still loading/decoding when the source
+    // flipped at the midpoint, so the whole stage went black for a
+    // moment. The leg driver now awaits the decode before flipping
+    // the source. Control decode() with a deferred promise: while
+    // it is pending, the source must NOT flip even past the
+    // midpoint; once it resolves, the swap fires.
+    vi.useFakeTimers();
+    let resolveDecode!: () => void;
+    const decodeDeferred = new Promise<void>((resolve) => {
+      resolveDecode = resolve;
+    });
+    const proto = window.HTMLImageElement.prototype as unknown as Record<string, unknown>;
+    const origDecode = proto.decode;
+    proto.decode = vi.fn().mockReturnValue(decodeDeferred);
+    try {
+      const { container } = render(<App />);
+      const stage = container.querySelector('#flight') as HTMLElement;
+      const photoImg = () =>
+        container.querySelector('#flight .photo > .photo-img') as HTMLImageElement;
+      expect(photoImg().getAttribute('src')).toContain('hero-tower.webp');
+      fireEvent.click(stage);
+      // Past the midpoint (900ms of the 1800ms leg) — but the decode
+      // is still pending, so the source must NOT have flipped yet.
+      await waitLeg(FLIGHT_MS * CUT_AT + 100);
+      expect(photoImg().getAttribute('src')).toContain('hero-tower.webp');
+      // The decode resolves: the swap fires.
+      await act(async () => {
+        resolveDecode();
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(photoImg().getAttribute('src')).toContain('pool-deck.webp');
+      // The leg completes and lands on the pool.
+      await waitLeg(FLIGHT_MS);
+      expect(landedScenes(container)).toEqual(['pool']);
+    } finally {
+      if (origDecode === undefined) {
+        delete proto.decode;
+      } else {
+        proto.decode = origDecode;
+      }
+    }
   });
 
   it('has no back control on the hero', () => {
