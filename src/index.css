@@ -45,20 +45,38 @@ a {
   text-decoration: none;
 }
 
-/* ---------- Sections: one full-screen scene each ---------- */
+/* ---------- Pinned flight: one fixed stage, tall scroll ---------- */
 
-.scene {
+/* The tall container gives the flight its scroll length — roughly one
+   viewport of scroll per scene. The stage stays pinned while the
+   container scrolls past it. */
+.flight {
   position: relative;
-  min-height: 100svh;
+}
+
+.flight-stage {
+  position: sticky;
+  top: 0;
+  height: 100svh;
+  overflow: hidden;
+}
+
+/* One scene layer per room, stacked in the stage. Opacity and photo
+   scale are driven by scroll progress (Motion), so rooms crossfade
+   into each other as the camera flies forward — the page never scrolls
+   past a stacked banner. */
+.flight-layer {
+  position: absolute;
+  inset: 0;
   overflow: hidden;
   display: flex;
 }
 
-/* Full-bleed photograph. The wrapper is taller than the section so
-   the scroll parallax (Motion y, ±5%) never exposes an edge. */
+/* Full-bleed photograph. The scroll zoom (Motion scale on the wrapper)
+   crops inward, so no overscan is needed. */
 .photo {
   position: absolute;
-  inset: -6% 0;
+  inset: 0;
   z-index: 0;
 }
 
@@ -66,13 +84,7 @@ a {
   width: 100%;
   height: 100%;
   object-fit: cover;
-  animation: kenburns 16s ease-in-out infinite alternate;
   will-change: transform;
-}
-
-@keyframes kenburns {
-  from { transform: scale(1); }
-  to { transform: scale(1.09); }
 }
 
 /* Legibility scrims over the photography. */
@@ -603,10 +615,6 @@ a {
 @media (prefers-reduced-motion: reduce) {
   html {
     scroll-behavior: auto;
-  }
-
-  .photo-img {
-    animation: none;
   }
 
   .scroll-hint span {
