@@ -126,12 +126,12 @@ describe('SARAB app', () => {
   it('every room photo is mounted on load, so a click never mounts a fresh image', () => {
     const { container } = render(<App />);
     const imgs = [...container.querySelectorAll('#flight img')];
-    // One visible photo element + one hidden preload <img> per
+    // One visible base photo + one hidden preload <img> per
     // unique photo (7 total, 6 unique files — the living-room photo
     // is shared by its chapter and the room).
     expect(imgs.length).toBe(7);
-    // Exactly one photo is visible — the single photo element whose
-    // source swaps at the cut. Two photos can never overlap.
+    // Exactly one photo is visible on mount — the base photo. The
+    // reveal photo only appears during a flight, growing over it.
     expect(container.querySelectorAll('#flight .photo-img').length).toBe(1);
     const srcs = imgs.map((i) => i.getAttribute('src'));
     for (const file of [
@@ -146,28 +146,38 @@ describe('SARAB app', () => {
     }
   });
 
-  it('the single photo swaps its source at the cut — no second photo is ever visible', async () => {
+  it('the doorway reveal grows the next room over the current one — both fully opaque', async () => {
     vi.useFakeTimers();
     const { container } = render(<App />);
     const stage = container.querySelector('#flight') as HTMLElement;
-    const photoImg = () => container.querySelector('#flight .photo-img') as HTMLImageElement;
+    const baseImg = () =>
+      container.querySelector('#flight .photo:not(.photo-reveal) > .photo-img') as HTMLImageElement;
+    const revealImg = () =>
+      container.querySelector('#flight .photo-reveal > .photo-img') as HTMLImageElement | null;
 
-    // On mount the photo is the tower, and it is the only photo.
-    expect(photoImg().getAttribute('src')).toContain('hero-tower.webp');
-    expect(container.querySelectorAll('#flight .photo-img').length).toBe(1);
+    // On mount only the base photo (tower) is visible; no reveal.
+    expect(baseImg().getAttribute('src')).toContain('hero-tower.webp');
+    expect(revealImg()).toBeNull();
 
     fireEvent.click(stage);
-    // Before the cut (half the leg, minus a beat) the photo is
-    // still the tower, zooming in.
-    await waitLeg(FLIGHT_MS / 2 - 10);
-    expect(photoImg().getAttribute('src')).toContain('hero-tower.webp');
-    // At the cut the source flips to the pool in one discrete step.
-    await waitLeg(20);
-    expect(photoImg().getAttribute('src')).toContain('pool-deck.webp');
-    // The flight lands on the pool.
-    await waitLeg(FLIGHT_MS / 2);
+    // During the flight the reveal (pool) grows over the base
+    // (tower). Both are fully opaque — neither photo has an opacity
+    // animation, so the two photos can never blend into a
+    // double-exposure.
+    const reveal = container.querySelector('#flight .photo-reveal') as HTMLElement;
+    expect(reveal).toBeTruthy();
+    expect(revealImg()?.getAttribute('src')).toContain('pool-deck.webp');
+    expect(baseImg().getAttribute('src')).toContain('hero-tower.webp');
+    expect(reveal.style.opacity).toBe('');
+    expect(
+      (container.querySelector('#flight .photo:not(.photo-reveal)') as HTMLElement).style.opacity,
+    ).toBe('');
+    // The flight lands on the pool; the reveal is gone and the
+    // base is the pool.
+    await waitLeg(FLIGHT_MS);
     expect(landedScenes(container)).toEqual(['pool']);
-    expect(photoImg().getAttribute('src')).toContain('pool-deck.webp');
+    expect(baseImg().getAttribute('src')).toContain('pool-deck.webp');
+    expect(revealImg()).toBeNull();
   });
 
   it('has no back control on the hero', () => {

@@ -15,13 +15,12 @@ import {
 } from '../src/data/scenes';
 import {
   CHAPTER_MS,
-  CUT_AT,
-  CUT_WINDOW,
   FLIGHT_MS,
   OPACITY_INCOMING,
-  OPACITY_INCOMING_SAME,
   OPACITY_OUTGOING,
-  OPACITY_OUTGOING_SAME,
+  REVEAL_EASE,
+  REVEAL_SCALE,
+  REVEAL_START,
   STOPS,
   ZOOM_CUT_BACK,
   ZOOM_CUT_DESKTOP,
@@ -176,58 +175,107 @@ describe('flight state machine', () => {
   });
 });
 
-describe('flight hand-off (discrete swap)', () => {
-  it('the stage shows exactly one photo at a time', () => {
-    // The state machine carries a single `photo` scene index — the
-    // stage holds one visible photo element, never a pair of layers
-    // with opacities, so two photos can never both be visible.
-    expect(initialFlightState.photo).toBe(0);
-    const flying = flightReducer(initialFlightState, { type: 'advance' });
-    expect(flying.photo).toBe(0);
-    expect(SCENES[flying.photo].id).toBe('tower');
+describe('doorway reveal', () => {
+  it('the reveal starts small and grows to full screen', () => {
+    // The next room's photo starts as a small centred doorway and
+    // scales up to fill the screen over the leg — a continuous
+    // scale, not a cut. The start is small but visible (a doorway,
+    // not a dot), and the end is exactly full-screen.
+    expect(REVEAL_START).toBeGreaterThan(0);
+    expect(REVEAL_START).toBeLessThan(1);
+    expect(keyframeValueAt(REVEAL_SCALE.values, REVEAL_SCALE.times, 0)).toBe(REVEAL_START);
+    expect(keyframeValueAt(REVEAL_SCALE.values, REVEAL_SCALE.times, 1)).toBe(1);
+    // It only grows — never shrinks — through the leg.
+    let prev = REVEAL_START;
+    for (let i = 1; i <= 100; i++) {
+      const t = i / 100;
+      const v = keyframeValueAt(REVEAL_SCALE.values, REVEAL_SCALE.times, t);
+      expect(v).toBeGreaterThanOrEqual(prev);
+      prev = v;
+    }
   });
 
-  it('the cut flips the photo discretely at the midpoint, with no intermediate', () => {
-    const flying = flightReducer(initialFlightState, { type: 'advance' });
-    // Before the cut the photo is still the outgoing room.
-    expect(flying.photo).toBe(0);
-    const cut = flightReducer(flying, { type: 'cut', legIndex: 0 });
-    // After the cut the photo is the incoming room — one step, no
-    // value in between (there is no opacity fade to interpolate).
-    expect(cut.photo).toBe(1);
-    // A cut for a leg that already finished does nothing.
-    expect(flightReducer(cut, { type: 'cut', legIndex: 99 })).toBe(cut);
-    // A cut with no flight does nothing.
-    expect(flightReducer(initialFlightState, { type: 'cut', legIndex: 0 })).toBe(
-      initialFlightState,
-    );
+  it('the reveal is scale-only: the photo never fades', () => {
+    // The photo hand-off is defined purely by scale (REVEAL_SCALE).
+    // The only opacity keyframes in the flight are the OVERLAY's
+    // (scrim + copy) — the photos are never given an opacity, so
+    // they can never blend into a muddy double-exposure. The reveal
+    // is fully opaque from the moment it appears.
+    expect(REVEAL_SCALE.values.length).toBe(2);
+    expect(REVEAL_SCALE.values[0]).toBe(REVEAL_START);
+    expect(REVEAL_SCALE.values[1]).toBe(1);
+    // The overlay (the only thing that fades) is a tint and text,
+    // not a photo — its keyframes are separate from the reveal's.
+    expect(OPACITY_INCOMING.values).not.toEqual(REVEAL_SCALE.values);
+    expect(OPACITY_OUTGOING.values).not.toEqual(REVEAL_SCALE.values);
   });
 
-  it('the photo follows the journey through chapter doorways', () => {
-    // pool -> "Step inside." doorway: the cut flips the photo to
-    // the living-room photo; the room leg that follows shows the
-    // same photo, so its cut changes the scene but not the image.
+  it('the current photo keeps zooming while the reveal grows', () => {
+    // The base photo zooms in for the whole leg (scale 1 → peak)
+    // while the next room grows over it, so the frame is always
+    // in motion — no stop-start. The peaks are all above 1.
+    for (const s of [ZOOM_CUT_DESKTOP, ZOOM_CUT_MOBILE, ZOOM_CUT_BACK]) {
+      expect(s).toBeGreaterThan(1);
+    }
+    expect(ZOOM_SAME_PHOTO).toBeGreaterThan(1);
+    // The reveal and the base zoom share one leg and one ease, so
+    // they move together for the whole flight.
+    expect(REVEAL_EASE.length).toBe(4);
+  });
+
+  it('the reveal covers the current photo completely by the end', () => {
+    // At t=1 the reveal is at scale 1 — full-screen (with the
+    // -2% overscan in CSS) — so the current photo is fully covered
+    // and the reveal becomes the photo the user is standing in.
+    expect(keyframeValueAt(REVEAL_SCALE.values, REVEAL_SCALE.times, 1)).toBe(1);
+    // The reveal's end scale matches the base's full-screen scale.
+    expect(REVEAL_SCALE.values[1]).toBe(1);
+  });
+
+  it('the reveal ease is a gentle ease-in-out, not a jumpy ease-out', () => {
+    // A symmetric ease-in-out: it accelerates into the doorway and
+    // decelerates as the room fills the screen. The strong
+    // ease-out ([0.19, 1, 0.22, 1]) is kept only for the panel and
+    // copy, not for the photo.
+    const [x1, y1, x2, y2] = REVEAL_EASE;
+    expect(y1).toBe(0);
+    expect(y2).toBe(1);
+    // Symmetric: x1 + x2 === 1, so the acceleration and the
+    // deceleration mirror each other.
+    expect(x1 + x2).toBeCloseTo(1, 10);
+    expect(REVEAL_EASE).not.toEqual([0.19, 1, 0.22, 1]);
+  });
+
+  it('the flight is unhurried', () => {
+    // A slightly longer flight (~1.6s) so the reveal has time to
+    // feel like a dolly, not a snap. Chapters stay shorter.
+    expect(FLIGHT_MS).toBe(1600);
+    expect(CHAPTER_MS).toBeLessThan(FLIGHT_MS);
+  });
+
+  it('the base photo follows the journey (set on leg completion)', () => {
+    // pool -> "Step inside." doorway: completing the chapter leg
+    // makes the base the living-room photo (the reveal is
+    // full-screen by then); completing the room leg lands on it.
     const atPool: FlightState = { current: 1, flight: null, outgoing: null, photo: 1 };
     const flying = flightReducer(atPool, { type: 'advance' });
     expect(flying.photo).toBe(1);
-    const cutChapter = flightReducer(flying, { type: 'cut', legIndex: 0 });
-    expect(cutChapter.photo).toBe(2);
-    const mid = flightReducer(cutChapter, { type: 'completeLeg' });
+    const mid = flightReducer(flying, { type: 'completeLeg' });
+    expect(mid.flight?.legIndex).toBe(1);
+    expect(mid.outgoing).toBe(2);
     expect(mid.photo).toBe(2);
-    const cutRoom = flightReducer(mid, { type: 'cut', legIndex: 1 });
-    expect(cutRoom.photo).toBe(3);
-    expect(SCENES[cutRoom.photo].img).toBe(SCENES[2].img);
-    const landed = flightReducer(cutRoom, { type: 'completeLeg' });
+    const landed = flightReducer(mid, { type: 'completeLeg' });
     expect(landed.current).toBe(3);
     expect(landed.photo).toBe(3);
   });
 
-  it('back and nav jumps move the photo discretely too', () => {
+  it('back and nav jumps move the base photo on landing', () => {
     const atLiving: FlightState = { current: 3, flight: null, outgoing: null, photo: 3 };
     const back = flightReducer(atLiving, { type: 'back' });
     expect(back.photo).toBe(3);
-    const cutBack = flightReducer(back, { type: 'cut', legIndex: 0 });
-    expect(cutBack.photo).toBe(1);
+    const landedBack = flightReducer(back, { type: 'completeLeg' });
+    expect(landedBack.current).toBe(1);
+    expect(landedBack.photo).toBe(1);
     const jumped = flightReducer(initialFlightState, { type: 'jump', target: 5 });
     expect(jumped.photo).toBe(5);
     expect(jumped.current).toBe(5);
@@ -236,14 +284,13 @@ describe('flight hand-off (discrete swap)', () => {
   it('the living → suite flight has two photo-change legs, so its zoom must restart per leg', () => {
     // Living → suite passes through the hallway: both legs change
     // the photo (living-room → hallway → suite), and both are
-    // forward legs, so the zoom keyframes are identical across
-    // the leg boundary. A declarative animation memoised on those
-    // keyframes would not restart — the room leg would run with
-    // the scale stalled at 1 and the source swap at its cut
-    // unmasked, so the photo just jumped ('nhảy loạn xạ' on a
-    // phone). The zoom is therefore restarted explicitly per leg
-    // (see Flight.tsx). Pool → living is different: its second
-    // leg shows the same photo, so its keyframes change there.
+    // forward legs, so the reveal and the zoom restart on each leg.
+    // The photos are keyed by scene (see Flight.tsx), so each leg
+    // mounts a fresh photo element and the zoom/reveal restart
+    // cleanly at the leg boundary — the zoom can never stall at 1
+    // and leave a leg with no motion ('nhảy loạn xạ' on a phone).
+    // Pool → living is different: its second leg shows the same
+    // photo, so there is no reveal there, only a drift.
     const atLiving: FlightState = { current: 3, flight: null, outgoing: null, photo: 3 };
     const flying = flightReducer(atLiving, { type: 'advance' });
     expect(flying.flight?.shots).toEqual([4, 5]);
@@ -258,38 +305,24 @@ describe('flight hand-off (discrete swap)', () => {
     expect(SCENES[3].img).toBe(SCENES[2].img);
   });
 
-  it('the overlay hard-cuts at the same midpoint as the photo', () => {
-    // The overlay (scrim + copy) is hidden before the cut and fully
-    // visible after it — the same instant the single photo's source
-    // swaps — so the scrim change is masked by the photo cut.
-    const before = CUT_AT - 0.01;
-    expect(keyframeValueAt(OPACITY_INCOMING.values, OPACITY_INCOMING.times, before)).toBe(0);
-    expect(keyframeValueAt(OPACITY_OUTGOING.values, OPACITY_OUTGOING.times, before)).toBe(1);
-    const after = CUT_AT + CUT_WINDOW;
-    expect(keyframeValueAt(OPACITY_INCOMING.values, OPACITY_INCOMING.times, after)).toBe(1);
-    expect(keyframeValueAt(OPACITY_OUTGOING.values, OPACITY_OUTGOING.times, after)).toBe(0);
-  });
-
-  it('the same-photo overlay never dips', () => {
-    // A chapter into its room dissolves only the overlay (the photo
-    // is a single element showing the same image), and the overlay
-    // crossfade is no-dip: the incoming is fully opaque before the
-    // outgoing leaves.
+  it('the overlay never dips', () => {
+    // The overlay (scrim + copy) dissolves with a no-dip crossfade
+    // on every leg: the incoming is fully opaque before the
+    // outgoing leaves, so the frame never dims.
     for (let i = 0; i <= 100; i++) {
       const t = i / 100;
-      expect(coverageAt(OPACITY_INCOMING_SAME, OPACITY_OUTGOING_SAME, t)).toBeGreaterThanOrEqual(
-        0.99,
-      );
+      expect(coverageAt(OPACITY_INCOMING, OPACITY_OUTGOING, t)).toBeGreaterThanOrEqual(0.99);
     }
-    const incomingDone =
-      OPACITY_INCOMING_SAME.times[OPACITY_INCOMING_SAME.times.length - 1];
-    const outgoingStarts = OPACITY_OUTGOING_SAME.times[1];
+    const incomingDone = OPACITY_INCOMING.times[OPACITY_INCOMING.times.length - 1];
+    const outgoingStarts = OPACITY_OUTGOING.times[1];
     expect(incomingDone).toBeLessThanOrEqual(outgoingStarts);
   });
 
   it('no photo scale ever drops below 1 while visible', () => {
     // A photo scaled below 1 no longer covers the viewport and the
-    // dark stage shows at the edges — a flicker.
+    // dark stage shows at the edges — a flicker. (REVEAL_START is
+    // intentionally below 1: the reveal is a small doorway, not a
+    // covering photo — it only reaches 1, full-screen, at the end.)
     for (const s of [ZOOM_CUT_DESKTOP, ZOOM_CUT_MOBILE, ZOOM_CUT_BACK, ZOOM_SAME_PHOTO]) {
       expect(s).toBeGreaterThanOrEqual(1);
     }
