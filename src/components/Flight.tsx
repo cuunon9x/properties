@@ -1,13 +1,10 @@
-import { useEffect } from 'react';
+import { useEffect, useMemo } from 'react';
 import { motion, type Transition } from 'motion/react';
 import { asset } from '../lib/assets';
 import {
   FLIGHT_EASE,
   OPACITY_INCOMING,
   OPACITY_OUTGOING,
-  REVEAL_EASE,
-  REVEAL_START,
-  ZOOM_SAME_PHOTO,
   type FlightController,
 } from '../lib/flight';
 import { RESERVE_SPECS, reserveHref, SCENES, type Scene } from '../data/scenes';
@@ -29,17 +26,16 @@ interface LayerProps {
 }
 
 /**
- * One room's OVERLAY: scrim + copy. The photos are NOT here — the
- * stage holds a base photo and, during a flight, a reveal photo
- * (see Flight). This layer only dissolves the tint and the text,
- * so it can never show a second photo or blend two photos.
+ * One room's OVERLAY: scrim + copy. The photo is NOT here — the
+ * stage holds a single photo element (see Flight). This layer only
+ * dissolves the tint and the text, so it can never show a second
+ * photo or blend two photos.
  *
  * Overlay hand-off: a no-dip crossfade on every leg — the incoming
  * overlay is fully opaque before the outgoing leaves, so the frame
- * never dims. The overlay sits above the reveal photo (z-index 3)
- * so the new text is legible over the new room; the outgoing
- * overlay sits below it (z-index 1) so the growing reveal covers
- * the old text as it fills the screen.
+ * never dims. The overlay sits above the photo (z-index 3 for the
+ * incoming/landed layer, so the new text is legible over the new
+ * room; the outgoing overlay sits at z-index 1).
  */
 function FlightLayer({ scene, mode, legMs, onNavigate }: LayerProps) {
   const isChapter = scene.kind === 'chapter';
@@ -67,11 +63,11 @@ function FlightLayer({ scene, mode, legMs, onNavigate }: LayerProps) {
             ease: mode === 'incoming' ? 'easeOut' : 'easeIn',
           };
 
-  // Copy: the room's headline rises in late, once the reveal has
-  // mostly filled the screen; a chapter line is the focus, so it
-  // comes in as the reveal grows. Outgoing copy gets out of the
-  // way fast. Idle copy stays hidden, so it is not already visible
-  // when the layer fades in.
+  // Copy: the room's headline rises in late, after the
+  // pass-through, as the reveal settles; a chapter line is the
+  // focus, so it comes in as the camera passes through. Outgoing
+  // copy gets out of the way fast. Idle copy stays hidden, so it
+  // is not already visible when the layer fades in.
   const copyInitial = { opacity: 0, y: isChapter ? 20 : 28 };
   const copyAnimate =
     mode === 'outgoing'
@@ -117,9 +113,9 @@ function FlightLayer({ scene, mode, legMs, onNavigate }: LayerProps) {
       animate={{ opacity: layerOpacity }}
       transition={layerTransition}
       style={{
-        // Outgoing below the reveal (the growing next photo covers
-        // the old text); incoming/landed above it (the new text
-        // stays legible over the new room).
+        // The overlays sit above the single photo (z-index 0):
+        // the outgoing overlay at 1, the incoming/landed overlay
+        // at 3, so the new text stays legible over the new room.
         zIndex: mode === 'outgoing' ? 1 : mode === 'idle' ? 0 : 3,
         visibility: mode === 'idle' ? 'hidden' : 'visible',
       }}
@@ -215,52 +211,51 @@ function FlightLayer({ scene, mode, legMs, onNavigate }: LayerProps) {
 }
 
 /** One hidden <img> per unique photo, so every room is fetched and
-    decoded up front and the reveal photo is ready the moment a
-    leg starts. (The living-room photo is shared by its chapter
+    decoded up front and the next room's photo is ready the moment
+    a leg starts. (The living-room photo is shared by its chapter
     and the room, so there are 6 unique photos for 7 scenes.) */
 const UNIQUE_PHOTOS: string[] = [...new Set(SCENES.map((s) => s.img))];
 
 /**
  * The locked, click-driven camera flight.
  * One fixed full-screen stage, no scrolling: clicking the stage (or
- * a key) flies the camera into the next room. The flight is a timed
- * Motion animation driven by a state machine (see lib/flight.ts);
- * chapter lines are doorway beats inside the flight into a room,
- * and the reserve panel is the final stop.
+ * a key) flies the camera into the next room like a DRONE. The
+ * flight is a timed Motion animation driven by a state machine
+ * (see lib/flight.ts); chapter lines are pass-through beats inside
+ * the flight into a room, and the reserve panel is the final stop.
  *
- * The hand-off is a DOORWAY REVEAL, not a cut and not a crossfade:
- *   - The BASE photo (the room being left) zooms in (scale 1 →
- *     ~1.25) for the whole leg, so the frame is always moving.
- *   - The REVEAL photo (the next room) starts SMALL and CENTRED
- *     — a distant doorway — and scales up smoothly to fill the
- *     screen over the leg, growing over the base photo.
- *   - BOTH photos are fully opaque at all times (opacity 1, never
- *     semi-transparent). The GPU draws the opaque reveal growing
- *     over the base; there is no alpha blending, so there is no
- *     muddy double-exposure and no flicker. A hard cut is gone
- *     too: the content change is a continuous scale, so the room
- *     change reads as flying forward through a doorway, not as a
- *     slideshow jump.
- *   - At the end of the leg the reveal is full-screen and the base
- *     is fully covered; the base then takes over the revealed
- *     shot (see the `photo` field in lib/flight.ts) and the reveal
- *     hides for the next leg.
- *   - The photos are keyed by scene (`key={photo}` / `key=
- *     {incoming}`), so each leg mounts a fresh photo element and
- *     the zoom/reveal restart cleanly at every leg boundary —
- *     even when two legs in a row change the photo with the same
- *     peak (living → suite: hallway, then suite). The zoom can
- *     never stall at a leg boundary.
+ * The hand-off is a DRONE fly-in, pass through, reveal — not a
+ * cut and not a crossfade:
+ *   - FLY IN: the single photo zooms in DEEP (scale 1 → ~2.2),
+ *     as if the drone is flying toward and into the building.
+ *   - PASS THROUGH: at the peak (the leg's midpoint) the photo's
+ *     source flips to the next room. At deep zoom the image is
+ *     abstract detail, so the content change is masked — it reads
+ *     as passing through the glass/wall, not as a cut. There is
+ *     only ever ONE photo element, so a double-exposure is
+ *     impossible by construction, and there is no opacity
+ *     crossfade (which flickered).
+ *   - REVEAL: the next room's photo starts at the same deep zoom
+ *     and zooms OUT to scale 1, revealing the full room — as if
+ *     the drone has entered and the camera settles to show the
+ *     whole living room / suite.
+ *   - The photo element is keyed by the leg's shot, so it
+ *     remounts (fresh, scale 1) at every leg boundary and the
+ *     zoom restarts cleanly — even when two legs in a row change
+ *     the photo with the same peak (living → suite: hallway, then
+ *     suite). The scale keyframes are memoised on the leg — never
+ *     on the photo — so the re-render that flips the source at
+ *     the peak cannot restart the zoom.
  * Every room's photo is preloaded and decoded up front (see the
  * preload strip below), and the incoming photo is decoded again
  * when its leg starts, so the reveal never waits on a decode and
- * never shows a blank doorway. No photo scale ever drops below 1
- * while visible, and the photos are oversized 2% in CSS, so the
+ * never shows a blank. No photo scale ever drops below 1 while
+ * visible, and the photos are oversized 2% in CSS, so the
  * viewport is always covered. Taps cannot flash a tap highlight
  * (see index.css).
  */
 export default function Flight({ controller }: { controller: FlightController }) {
-  const { current, incoming, outgoing, flying, legMs, zoomCut, photo } = controller;
+  const { current, incoming, outgoing, flying, legMs, scaleKeyframes, photo } = controller;
 
   const layers = SCENES.map((_scene, index) => {
     let mode: LayerMode = 'idle';
@@ -272,19 +267,23 @@ export default function Flight({ controller }: { controller: FlightController })
     }
     return { index, mode };
   });
-  const samePhoto =
-    flying && outgoing !== null && SCENES[incoming].img === SCENES[outgoing].img;
 
-  // The base photo: the room being left (or stood in). Keyed by
-  // scene, so each leg mounts a fresh element and the zoom restarts
-  // cleanly at every leg boundary. It zooms in for the whole leg
-  // (a gentle drift when the leg shows the same photo), and settles
-  // to 1 when landed.
+  // The single photo: the room the camera is in (or flying into).
+  // Keyed by the leg's shot, so it remounts (fresh, scale 1) at
+  // every leg boundary and the zoom restarts cleanly. The scale
+  // keyframes are memoised on the leg — never on the photo — so
+  // the re-render that flips the source at the peak cannot restart
+  // the zoom. When landed it settles gently to scale 1.
   const photoSrc = asset(SCENES[photo].img);
-  const baseScale = flying ? (samePhoto ? ZOOM_SAME_PHOTO : zoomCut) : 1;
-  const baseTransition: Transition = flying
-    ? { duration: legMs / 1000, ease: REVEAL_EASE }
-    : { duration: 0.8, ease: 'easeOut' };
+  const scaleAnimate = flying ? scaleKeyframes.values : 1;
+  const scaleTransition: Transition = useMemo<Transition>(() => {
+    if (!flying) return { duration: 0.8, ease: 'easeOut' };
+    return {
+      duration: legMs / 1000,
+      times: scaleKeyframes.times,
+      ease: scaleKeyframes.eases,
+    };
+  }, [flying, legMs, scaleKeyframes]);
 
   // Decode every room photo up front, so a click never waits on a
   // fresh image mount or decode. (The images are in the DOM — the
@@ -301,12 +300,12 @@ export default function Flight({ controller }: { controller: FlightController })
   }, []);
 
   // Decode the incoming room's photo when a leg starts, so the
-  // reveal (which grows from the centre) never shows a blank
-  // doorway. The images are already decoded on mount; this is a
+  // reveal (which zooms out from the deep-zoom peak) never shows
+  // a blank. The images are already decoded on mount; this is a
   // cheap re-decode (the URL is cached) that covers a bitmap
   // evicted under memory pressure on a phone — if the next image
-  // were not decoded when the reveal starts, the doorway would
-  // paint blank for a frame and the view would jump.
+  // were not decoded when the source flips at the peak, the
+  // reveal would paint blank for a frame and the view would jump.
   useEffect(() => {
     if (!flying) return;
     const img = new Image();
@@ -332,41 +331,23 @@ export default function Flight({ controller }: { controller: FlightController })
       role="group"
       aria-label="SARAB — click, or press the Right arrow key, to step inside"
     >
-      {/* The base photo — the room being left. Keyed by scene so
-          it remounts (fresh, scale 1) whenever the base takes over
-          a revealed shot at a leg boundary. */}
+      {/* The single photo — the room the camera is in. Keyed by
+          the leg's shot so it remounts at every leg boundary; the
+          source flips to the next room at the deep-zoom peak
+          (the leg's midpoint), and the scale animation runs
+          through that flip untouched. Fully opaque at all times:
+          no opacity animation, so two photos can never blend. */}
       <motion.div
-        key={photo}
+        key={incoming}
         className="photo"
         initial={{ scale: 1 }}
-        animate={{ scale: baseScale }}
-        transition={baseTransition}
+        animate={{ scale: scaleAnimate }}
+        transition={scaleTransition}
         style={{ willChange: 'transform' }}
         aria-hidden="true"
       >
         <img className="photo-img" src={photoSrc} alt="" />
       </motion.div>
-
-      {/* The doorway reveal — the next room, growing from a small
-          centred doorway to full-screen over the base photo. Only
-          during a photo-change leg (a same-photo leg has nothing
-          new to reveal). Keyed by the incoming shot so it mounts
-          fresh at REVEAL_START on every leg. Fully opaque at all
-          times: no opacity animation, so the two photos can never
-          blend. */}
-      {flying && !samePhoto && (
-        <motion.div
-          key={incoming}
-          className="photo photo-reveal"
-          initial={{ scale: REVEAL_START }}
-          animate={{ scale: 1 }}
-          transition={{ duration: legMs / 1000, ease: REVEAL_EASE }}
-          style={{ willChange: 'transform' }}
-          aria-hidden="true"
-        >
-          <img className="photo-img" src={asset(SCENES[incoming].img)} alt="" />
-        </motion.div>
-      )}
 
       {layers.map(({ index, mode }) => (
         <FlightLayer
@@ -379,7 +360,7 @@ export default function Flight({ controller }: { controller: FlightController })
       ))}
 
       {/* Preload every unique room photo up front (hidden), so the
-          reveal photo is ready the moment a leg starts. */}
+          next room's photo is ready the moment a leg starts. */}
       <div className="photo-preload" aria-hidden="true">
         {UNIQUE_PHOTOS.map((file) => (
           <img key={file} src={asset(file)} alt="" />
