@@ -1,5 +1,6 @@
-// Pure-logic checks: scene journey integrity, nav targets, reserve
-// details, and that every referenced photo exists. No DOM needed.
+// Pure-logic checks: the locked click-driven flight state machine,
+// scene journey integrity, nav targets, reserve details, and that
+// every referenced photo exists. No DOM needed.
 import { describe, it, expect } from 'vitest';
 import { existsSync } from 'node:fs';
 import { join, dirname } from 'node:path';
@@ -13,73 +14,153 @@ import {
   sceneById,
 } from '../src/data/scenes';
 import {
-  copyOpacityKeyframes,
-  layerOpacityKeyframes,
-  panelKeyframes,
-  photoScaleKeyframes,
-  sceneProgress,
-  type Keyframes,
+  CHAPTER_MS,
+  FLIGHT_MS,
+  STOPS,
+  chapterBefore,
+  flightReducer,
+  initialFlightState,
+  isStop,
+  legMsFor,
+  nextStop,
+  prevStop,
+  stopSceneForId,
+  type FlightState,
 } from '../src/lib/flight';
 
-/** Linear sample of a keyframe track at scroll progress p. */
-function sample(kf: Keyframes, p: number): number {
-  const { positions, values } = kf;
-  if (p <= positions[0]) return values[0];
-  for (let i = 1; i < positions.length; i++) {
-    if (p <= positions[i]) {
-      const t = (p - positions[i - 1]) / (positions[i] - positions[i - 1]);
-      return values[i - 1] + t * (values[i] - values[i - 1]);
-    }
-  }
-  return values[values.length - 1];
-}
-
-describe('flight', () => {
-  it('the first scene is visible at the top, the last at the bottom', () => {
-    expect(sample(layerOpacityKeyframes(0, 7), 0)).toBe(1);
-    expect(sample(layerOpacityKeyframes(6, 7), 1)).toBe(1);
-    expect(sample(layerOpacityKeyframes(0, 7), 1)).toBe(0);
-    expect(sample(layerOpacityKeyframes(6, 7), 0)).toBe(0);
+describe('flight state machine', () => {
+  it('starts at the tower, standing still', () => {
+    expect(initialFlightState.current).toBe(0);
+    expect(initialFlightState.flight).toBeNull();
+    expect(initialFlightState.outgoing).toBeNull();
   });
 
-  it('scenes crossfade at each boundary — opacities sum to 1 there', () => {
-    for (let i = 0; i < 6; i++) {
-      const boundary = (i + 1) / 7;
-      const out = sample(layerOpacityKeyframes(i, 7), boundary);
-      const inn = sample(layerOpacityKeyframes(i + 1, 7), boundary);
-      expect(out).toBeCloseTo(0.5, 5);
-      expect(inn).toBeCloseTo(0.5, 5);
-      expect(out + inn).toBeCloseTo(1, 5);
-    }
+  it('the stops are the rooms, in journey order', () => {
+    expect(STOPS).toEqual([0, 1, 3, 5, 6]);
+    expect(STOPS.map((i) => SCENES[i].id)).toEqual([
+      'tower',
+      'pool',
+      'living',
+      'suites',
+      'reserve',
+    ]);
   });
 
-  it('each photo zooms from 1 to its zoom max across its segment', () => {
-    for (let i = 0; i < 7; i++) {
-      const kf = photoScaleKeyframes(i, 7, 1.25);
-      expect(sample(kf, kf.positions[0])).toBe(1);
-      expect(sample(kf, kf.positions[kf.positions.length - 1])).toBe(1.25);
-    }
-    const mobile = photoScaleKeyframes(2, 7, 1.12);
-    expect(sample(mobile, mobile.positions[mobile.positions.length - 1])).toBe(1.12);
+  it('advance from the tower flies straight to the pool', () => {
+    const s = flightReducer(initialFlightState, { type: 'advance' });
+    expect(s.flight?.shots).toEqual([1]);
+    expect(s.flight?.destination).toBe(1);
+    expect(s.flight?.direction).toBe('forward');
+    expect(s.outgoing).toBe(0);
   });
 
-  it('hero copy is visible on entry, closing copy stays at the end', () => {
-    expect(sample(copyOpacityKeyframes(0, 7), 0)).toBe(1);
-    expect(sample(copyOpacityKeyframes(6, 7), 1)).toBe(1);
-    expect(sample(copyOpacityKeyframes(3, 7), 0)).toBe(0);
-    expect(sample(copyOpacityKeyframes(3, 7), 1)).toBe(0);
+  it('advance from the pool passes through the "Step inside." doorway into the living room', () => {
+    const atPool: FlightState = { current: 1, flight: null, outgoing: null };
+    const s = flightReducer(atPool, { type: 'advance' });
+    expect(s.flight?.shots).toEqual([2, 3]);
+    expect(s.flight?.destination).toBe(3);
+    expect(chapterBefore(3)).toBe(2);
   });
 
-  it('sceneProgress centres each scene in its segment', () => {
-    expect(sceneProgress(0, 7)).toBeCloseTo(0.5 / 7, 5);
-    expect(sceneProgress(3, 7)).toBeCloseTo(3.5 / 7, 5);
-    expect(sceneProgress(6, 7)).toBeCloseTo(6.5 / 7, 5);
+  it('a chapter leg lands on the room when it completes', () => {
+    const atPool: FlightState = { current: 1, flight: null, outgoing: null };
+    const flying = flightReducer(atPool, { type: 'advance' });
+    const mid = flightReducer(flying, { type: 'completeLeg' });
+    expect(mid.flight?.legIndex).toBe(1);
+    expect(mid.outgoing).toBe(2);
+    const landed = flightReducer(mid, { type: 'completeLeg' });
+    expect(landed.current).toBe(3);
+    expect(landed.flight).toBeNull();
+    expect(landed.outgoing).toBeNull();
   });
 
-  it('the reserve panel only rises at the very end of the scroll', () => {
-    expect(sample(panelKeyframes().opacity, 0.5)).toBe(0);
-    expect(sample(panelKeyframes().opacity, 0.88)).toBe(0);
-    expect(sample(panelKeyframes().opacity, 1)).toBe(1);
+  it('advance from the living room passes through the hallway into the suite', () => {
+    const atLiving: FlightState = { current: 3, flight: null, outgoing: null };
+    const s = flightReducer(atLiving, { type: 'advance' });
+    expect(s.flight?.shots).toEqual([4, 5]);
+    expect(s.flight?.destination).toBe(5);
+  });
+
+  it('advance from the suite flies straight to the reserve panel', () => {
+    const atSuites: FlightState = { current: 5, flight: null, outgoing: null };
+    const s = flightReducer(atSuites, { type: 'advance' });
+    expect(s.flight?.shots).toEqual([6]);
+  });
+
+  it('advance at the reserve panel does nothing', () => {
+    const atReserve: FlightState = { current: 6, flight: null, outgoing: null };
+    expect(flightReducer(atReserve, { type: 'advance' })).toBe(atReserve);
+  });
+
+  it('a click during a flight is ignored', () => {
+    const atPool: FlightState = { current: 1, flight: null, outgoing: null };
+    const flying = flightReducer(atPool, { type: 'advance' });
+    expect(flightReducer(flying, { type: 'advance' })).toBe(flying);
+    expect(flightReducer(flying, { type: 'back' })).toBe(flying);
+    expect(flightReducer(flying, { type: 'goTo', target: 5 })).toBe(flying);
+  });
+
+  it('back flies straight to the previous room, skipping chapters', () => {
+    const atLiving: FlightState = { current: 3, flight: null, outgoing: null };
+    const s = flightReducer(atLiving, { type: 'back' });
+    expect(s.flight?.shots).toEqual([1]);
+    expect(s.flight?.direction).toBe('back');
+    expect(s.flight?.destination).toBe(1);
+    const atSuites: FlightState = { current: 5, flight: null, outgoing: null };
+    expect(flightReducer(atSuites, { type: 'back' }).flight?.shots).toEqual([3]);
+  });
+
+  it('back at the tower does nothing', () => {
+    expect(flightReducer(initialFlightState, { type: 'back' })).toBe(initialFlightState);
+  });
+
+  it('a nav jump flies directly to the room, with no chapter in between', () => {
+    const s = flightReducer(initialFlightState, { type: 'goTo', target: 5 });
+    expect(s.flight?.shots).toEqual([5]);
+    expect(s.flight?.direction).toBe('forward');
+    const back = flightReducer(
+      { current: 5, flight: null, outgoing: null },
+      { type: 'goTo', target: 0 },
+    );
+    expect(back.flight?.shots).toEqual([0]);
+    expect(back.flight?.direction).toBe('back');
+  });
+
+  it('a nav jump to the room you are in does nothing', () => {
+    const atLiving: FlightState = { current: 3, flight: null, outgoing: null };
+    expect(flightReducer(atLiving, { type: 'goTo', target: 3 })).toBe(atLiving);
+  });
+
+  it('jump moves instantly (reduced motion)', () => {
+    const s = flightReducer(initialFlightState, { type: 'jump', target: 5 });
+    expect(s.current).toBe(5);
+    expect(s.flight).toBeNull();
+  });
+
+  it('a chapter leg is shorter than a room leg', () => {
+    expect(legMsFor(2)).toBe(CHAPTER_MS);
+    expect(legMsFor(4)).toBe(CHAPTER_MS);
+    expect(legMsFor(3)).toBe(FLIGHT_MS);
+    expect(CHAPTER_MS).toBeLessThan(FLIGHT_MS);
+  });
+
+  it('nav ids resolve to stops, chapters do not', () => {
+    expect(stopSceneForId('tower')).toBe(0);
+    expect(stopSceneForId('living')).toBe(3);
+    expect(stopSceneForId('suites')).toBe(5);
+    expect(stopSceneForId('reserve')).toBe(6);
+    expect(stopSceneForId('step-inside')).toBeNull();
+    expect(stopSceneForId('nope')).toBeNull();
+  });
+
+  it('nextStop / prevStop walk the stops', () => {
+    expect(nextStop(0)).toBe(1);
+    expect(nextStop(1)).toBe(3);
+    expect(nextStop(6)).toBeNull();
+    expect(prevStop(3)).toBe(1);
+    expect(prevStop(0)).toBeNull();
+    expect(isStop(2)).toBe(false);
+    expect(isStop(3)).toBe(true);
   });
 });
 
