@@ -16,6 +16,14 @@
 
 * { box-sizing: border-box; }
 
+/* No tap-highlight flash on phones: tapping the stage (or any
+   control) must not paint the browser's grey tap overlay across
+   the screen — on a phone that flash is exactly the 'nhấp nháy'
+   the user saw, and desktop browsers never show it. */
+* {
+  -webkit-tap-highlight-color: transparent;
+}
+
 /* Locked site: one fixed viewport, no scrolling at all. */
 html,
 body {
@@ -36,6 +44,9 @@ body {
   line-height: 1.6;
   -webkit-font-smoothing: antialiased;
   overscroll-behavior: none;
+  /* Taps fire immediately (no double-tap-zoom delay) — the page is
+     locked, so there is no panning or zooming to preserve. */
+  touch-action: manipulation;
 }
 
 .app {
@@ -71,6 +82,12 @@ a {
   /* Dark stage: if any gap ever opened mid-flight it reads as a
      dark fade, never a white flash. */
   background: #0e0b09;
+  /* No tap highlight, no text selection, no long-press callout on
+     phones — a tap must only start the flight, never flash. */
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
 }
 
 .flight:focus-visible {
@@ -96,12 +113,14 @@ a {
 
 /* Full-bleed photograph. Oversized 2% so the photo always covers
    the viewport with margin, even at scale exactly 1 — the flight
-   zoom crops inward from there, and no scale ever drops below 1. */
+   zoom crops inward from there, and no scale ever drops below 1.
+   (No will-change here: only the landed / incoming / outgoing
+   photos are promoted to their own GPU layer, inline in Flight.tsx,
+   so a phone carries at most two large textures during a flight.) */
 .photo {
   position: absolute;
   inset: -2%;
   z-index: 0;
-  will-change: transform;
 }
 
 .photo-img {
@@ -216,8 +235,10 @@ a {
   letter-spacing: 0.26em;
   text-transform: uppercase;
   color: var(--ink);
-  background: rgba(20, 16, 12, 0.32);
-  backdrop-filter: blur(6px);
+  /* Solid translucent background, no backdrop-filter: blurring the
+     backdrop forces a phone GPU to re-sample the animating photo
+     under this button every frame — a flicker source. */
+  background: rgba(20, 16, 12, 0.6);
   transition: background 0.3s ease, border-color 0.3s ease;
 }
 
@@ -271,9 +292,9 @@ a {
   padding: 0.55rem 1.1rem;
   border: 1px solid var(--line);
   border-radius: 999px;
-  background: rgba(20, 16, 12, 0.32);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
+  /* Solid translucent background, no backdrop-filter (see the note
+     on .hero-cta): the back pill sits over the animating photo. */
+  background: rgba(20, 16, 12, 0.6);
   color: var(--ink);
   font-family: var(--sans);
   font-size: 0.72rem;
@@ -361,7 +382,7 @@ a {
 .closing-copy {
   position: relative;
   z-index: 2;
-  padding: 22vh 1.5rem 0;
+  padding: 22svh 1.5rem 0;
   text-align: center;
 }
 
@@ -462,9 +483,11 @@ a {
 }
 
 .nav.scrolled {
-  background: rgba(14, 11, 9, 0.72);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
+  /* Solid translucent background, no backdrop-filter: the nav sits
+     over the animating photo on every frame of every flight, and
+     blurring that backdrop is the most expensive thing a phone GPU
+     does here. */
+  background: rgba(14, 11, 9, 0.88);
   border-bottom-color: rgba(245, 234, 217, 0.08);
 }
 
@@ -483,9 +506,8 @@ a {
   padding: 0.35rem;
   border: 1px solid rgba(245, 234, 217, 0.22);
   border-radius: 999px;
-  background: rgba(20, 16, 12, 0.32);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
+  /* Solid translucent background, no backdrop-filter (see .nav). */
+  background: rgba(20, 16, 12, 0.6);
 }
 
 .nav-links a {
@@ -535,8 +557,8 @@ a {
   padding: 0.6rem;
   border: 1px solid rgba(245, 234, 217, 0.28);
   border-radius: 999px;
-  background: rgba(20, 16, 12, 0.32);
-  backdrop-filter: blur(8px);
+  /* Solid translucent background, no backdrop-filter (see .nav). */
+  background: rgba(20, 16, 12, 0.6);
   cursor: pointer;
 }
 
@@ -557,9 +579,9 @@ a {
   align-items: center;
   justify-content: center;
   gap: 1.4rem;
+  /* Nearly opaque already, so the blur bought almost nothing —
+     drop it rather than pay the phone GPU to re-sample it. */
   background: rgba(14, 11, 9, 0.96);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
   padding: 2rem;
   text-align: center;
 }
@@ -638,7 +660,7 @@ a {
   }
 
   .closing-copy {
-    padding-top: 16vh;
+    padding-top: 16svh;
   }
 
   .reserve-panel {
