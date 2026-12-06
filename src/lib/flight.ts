@@ -9,13 +9,15 @@
 // clicks, so rapid clicking cannot queue up broken states.
 //
 // Smoothness: the flight is a TIMED Motion animation (never
-// scroll-linked). The hand-off never dips (see OPACITY_INCOMING /
-// OPACITY_OUTGOING below): the incoming is fully opaque before the
-// outgoing starts to leave, so at every moment at least one layer
-// is fully opaque and the dark stage can never show through —
-// otherwise the whole viewport visibly dims mid-flight and the
-// click reads as a flicker. There is no blur filter anywhere, so
-// the flight stays crisp.
+// scroll-linked). The hand-off is a ZOOM-CUT (see OPACITY_INCOMING /
+// OPACITY_OUTGOING below): a single photo flies — the outgoing
+// pushes in, the image swaps instantly at peak zoom, the incoming
+// settles. There is no moment where two photos overlap with partial
+// opacity, so a mobile GPU never has to composite two large
+// alpha-blended textures. The earlier no-dip crossfade was
+// flicker-free on desktop but still flickered on the user's phone,
+// so the crossfade is gone for photo changes. There is no blur
+// filter anywhere, so the flight stays crisp.
 
 import { useCallback, useEffect, useReducer, useState } from 'react';
 import { SCENES, sceneById } from '../data/scenes';
@@ -28,42 +30,56 @@ export const CHAPTER_MS = 1000;
 /** The -VERSE flight ease: fast out, long soft settle. */
 export const FLIGHT_EASE: [number, number, number, number] = [0.19, 1, 0.22, 1];
 
-/** Incoming photo start scale, forward flight (different photo). */
-export const ZOOM_IN_DESKTOP = 1.12;
-export const ZOOM_IN_MOBILE = 1.08;
-/** Outgoing photo end scale, forward flight. */
-export const ZOOM_OUT_DESKTOP = 1.14;
-export const ZOOM_OUT_MOBILE = 1.1;
-/** Back flight: the camera settles gently instead of pushing in.
-    Both scales stay at or above 1 — a photo that shrinks below 1
-    no longer covers the viewport and the dark stage shows at the
-    edges, which reads as a flicker. (The old 0.9 / 0.92 did exactly
-    that.) */
-export const ZOOM_BACK_IN = 1.06;
-export const ZOOM_BACK_OUT = 1.06;
+/**
+ * Zoom-cut hand-off (the photo changes): a SINGLE photo flies. The
+ * outgoing pushes in to the cut peak over the first half of the leg,
+ * fully opaque; at the midpoint the image swaps instantly to the
+ * incoming room (already at the same peak scale); the incoming
+ * settles over the second half. There is no moment where two photos
+ * overlap with partial opacity, so a mobile GPU never has to
+ * composite two large alpha-blended textures — the crossfade itself
+ * was the flicker risk on a phone. The swap window is 1% of the leg
+ * (~14ms, under one frame) — a cut, not a dimming pulse.
+ */
+/** The swap happens at the midpoint of the leg. */
+export const CUT_AT = 0.5;
+/** The swap window, as a fraction of the leg (~14ms at 1400ms). */
+export const CUT_WINDOW = 0.01;
+export const OPACITY_INCOMING: { values: number[]; times: number[] } = {
+  values: [0, 0, 1],
+  times: [0, CUT_AT, CUT_AT + CUT_WINDOW],
+};
+export const OPACITY_OUTGOING: { values: number[]; times: number[] } = {
+  values: [1, 1, 0],
+  times: [0, CUT_AT, CUT_AT + CUT_WINDOW],
+};
+
+/** Zoom-cut peak scale (the push-in that masks the swap). */
+export const ZOOM_CUT_DESKTOP = 1.25;
+export const ZOOM_CUT_MOBILE = 1.2;
+/** Back-flight peak: gentle, the same as the old back zoom. Both
+    scales stay at or above 1 — a photo that shrinks below 1 no
+    longer covers the viewport and the dark stage shows at the edges,
+    which reads as a flicker. */
+export const ZOOM_CUT_BACK = 1.06;
 /** Same-photo leg (chapter → its room): the photo is already
     there, so it only drifts a little further in instead of
     restarting the zoom. */
 export const ZOOM_SAME_PHOTO = 1.06;
 
 /**
- * Layer opacity keyframes for one leg of the flight (fractions of
- * the leg). The hand-off must never dip: the incoming is fully
- * opaque BEFORE the outgoing starts to leave, so at every moment
- * at least one layer is fully opaque and the stage background can
- * never show through.
- *
- * The old keyframes were the flicker: the incoming held at 0 until
- * 0.6 and faded in 0.6–0.9 while the outgoing faded out 0.55–0.8,
- * so both layers were partly transparent at once and the combined
- * coverage dipped to ~0.8 — the whole viewport visibly dimmed for
- * ~280ms mid-flight, then brightened again.
+ * Same-photo hand-off (a chapter leg into its room): the photo is
+ * identical in both layers, so a crossfade of identical pixels is
+ * invisible — only the scrim and the copy dissolve. Keep the no-dip
+ * crossfade here (incoming fully opaque before the outgoing leaves),
+ * because an instant swap would make the scrim and the chapter line
+ * jump.
  */
-export const OPACITY_INCOMING: { values: number[]; times: number[] } = {
+export const OPACITY_INCOMING_SAME: { values: number[]; times: number[] } = {
   values: [0, 0, 1],
   times: [0, 0.25, 0.6],
 };
-export const OPACITY_OUTGOING: { values: number[]; times: number[] } = {
+export const OPACITY_OUTGOING_SAME: { values: number[]; times: number[] } = {
   values: [1, 1, 0],
   times: [0, 0.6, 0.9],
 };
@@ -84,15 +100,31 @@ export function keyframeValueAt(values: number[], times: number[], t: number): n
 }
 
 /**
- * Combined image coverage of the hand-off at leg progress `t`:
- * the incoming layer (on top) plus whatever of the outgoing shows
- * through it. 1 means the stage is fully covered by a photo; below
- * 1 the dark stage background shows through and the flight flickers.
+ * Combined image coverage for a pair of opacity keyframe sets at
+ * leg progress `t`: the incoming layer (on top) plus whatever of
+ * the outgoing shows through it. 1 means the stage is fully covered
+ * by a photo; below 1 the dark stage background shows through and
+ * the flight flickers.
  */
+export function coverageAt(
+  incoming: { values: number[]; times: number[] },
+  outgoing: { values: number[]; times: number[] },
+  t: number,
+): number {
+  const inc = keyframeValueAt(incoming.values, incoming.times, t);
+  const out = keyframeValueAt(outgoing.values, outgoing.times, t);
+  return inc + (1 - inc) * out;
+}
+
+/** Coverage of the zoom-cut hand-off at leg progress `t`. It is 1
+    everywhere except the ~14ms cut window at the midpoint. */
 export function flightCoverageAt(t: number): number {
-  const incoming = keyframeValueAt(OPACITY_INCOMING.values, OPACITY_INCOMING.times, t);
-  const outgoing = keyframeValueAt(OPACITY_OUTGOING.values, OPACITY_OUTGOING.times, t);
-  return incoming + (1 - incoming) * outgoing;
+  return coverageAt(OPACITY_INCOMING, OPACITY_OUTGOING, t);
+}
+
+/** Coverage of the same-photo hand-off at leg progress `t`. */
+export function flightCoverageSameAt(t: number): number {
+  return coverageAt(OPACITY_INCOMING_SAME, OPACITY_OUTGOING_SAME, t);
 }
 
 /** Scene indexes the user can land on, in journey order:
@@ -244,10 +276,9 @@ export interface FlightController {
   direction: 'forward' | 'back';
   /** Duration of the leg in progress, ms (0 when standing still). */
   legMs: number;
-  /** Incoming photo start scale (forward, different photo). */
-  zoomIn: number;
-  /** Outgoing photo end scale (forward). */
-  zoomOut: number;
+  /** The push-in peak for the flight in progress: a strong push
+      forward, a gentle one back. The zoom-cut masks the swap. */
+  zoomCut: number;
   /** Fly into the next room (ignored while flying / at the end). */
   advance: () => void;
   /** Fly back to the previous room (ignored while flying / at the tower). */
@@ -307,8 +338,10 @@ export function useFlight(): FlightController {
   const incoming = state.flight ? state.flight.shots[state.flight.legIndex] : state.current;
   const direction = state.flight?.direction ?? 'forward';
   const legMs = state.flight ? legMsFor(incoming) : 0;
-  const zoomIn = mobile ? ZOOM_IN_MOBILE : ZOOM_IN_DESKTOP;
-  const zoomOut = mobile ? ZOOM_OUT_MOBILE : ZOOM_OUT_DESKTOP;
+  /** The push-in peak for this flight: a strong push forward, a
+      gentle one back. */
+  const zoomCut =
+    direction === 'back' ? ZOOM_CUT_BACK : mobile ? ZOOM_CUT_MOBILE : ZOOM_CUT_DESKTOP;
 
   useEffect(() => {
     if (!state.flight) return;
@@ -381,8 +414,7 @@ export function useFlight(): FlightController {
     flying,
     direction,
     legMs,
-    zoomIn,
-    zoomOut,
+    zoomCut,
     advance,
     back,
     goToScene,
