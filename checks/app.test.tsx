@@ -62,6 +62,18 @@ function renderedScenes(container: HTMLElement): string[] {
   ) as string[];
 }
 
+/** The scene ids whose layer is the one on screen (landed). */
+function landedScenes(container: HTMLElement): string[] {
+  return [...container.querySelectorAll('main [data-scene][data-mode="landed"]')].map((s) =>
+    s.getAttribute('data-scene'),
+  ) as string[];
+}
+
+/** The mode of one scene's layer (landed / incoming / outgoing / idle). */
+function layerMode(container: HTMLElement, id: string): string | null {
+  return container.querySelector(`main [data-scene="${id}"]`)?.getAttribute('data-mode') ?? null;
+}
+
 /** Fast-forward the flight's leg timer (the clock that lands a leg). */
 async function waitLeg(ms: number): Promise<void> {
   await act(async () => {
@@ -81,20 +93,53 @@ describe('SARAB app', () => {
     );
   });
 
-  it('renders the locked stage with only the hero on mount', () => {
+  it('renders the locked stage with every room mounted, only the hero landed', () => {
     const { container } = render(<App />);
     expect(container.querySelector('#flight')).toBeTruthy();
-    expect(renderedScenes(container)).toEqual(['tower']);
+    // All rooms are mounted up front so a click never mounts a
+    // fresh photo — only the hero is the landed (visible) one.
+    expect(renderedScenes(container)).toEqual([
+      'tower',
+      'pool',
+      'step-inside',
+      'living',
+      'further-in',
+      'suites',
+      'reserve',
+    ]);
+    expect(landedScenes(container)).toEqual(['tower']);
+    expect(layerMode(container, 'living')).toBe('idle');
+    expect(layerMode(container, 'reserve')).toBe('idle');
   });
 
   it('renders the hero headline and the click hint on mount', () => {
-    render(<App />);
+    const { container } = render(<App />);
     expect(screen.getByRole('heading', { level: 1 }).textContent).toContain('SARAB');
     expect(screen.getByText('A residence above the Gulf')).toBeTruthy();
     expect(screen.getByText('Click to step inside')).toBeTruthy();
-    // The other rooms are not in the DOM until the user flies to them.
-    expect(screen.queryByText('The Living Room')).toBeNull();
-    expect(screen.queryByText('Reserve a private viewing')).toBeNull();
+    // Every room is already mounted (photos preloaded), but only
+    // the hero is landed — the living room and reserve are idle.
+    expect(layerMode(container, 'living')).toBe('idle');
+    expect(layerMode(container, 'reserve')).toBe('idle');
+  });
+
+  it('every room photo is mounted on load, so a click never mounts a fresh image', () => {
+    const { container } = render(<App />);
+    const imgs = [...container.querySelectorAll('#flight img')];
+    // One <img> per scene (7 scenes, 6 unique photos — the living
+    // room photo is shared by its chapter and the room).
+    expect(imgs.length).toBe(7);
+    const srcs = imgs.map((i) => i.getAttribute('src'));
+    for (const file of [
+      'hero-tower.webp',
+      'pool-deck.webp',
+      'living-room.webp',
+      'hallway.webp',
+      'master-suite.webp',
+      'suite-detail.webp',
+    ]) {
+      expect(srcs.some((s) => s?.endsWith(`assets/${file}`))).toBe(true);
+    }
   });
 
   it('has no back control on the hero', () => {
@@ -108,9 +153,11 @@ describe('SARAB app', () => {
     const stage = container.querySelector('#flight') as HTMLElement;
 
     fireEvent.click(stage);
-    expect(renderedScenes(container)).toContain('pool');
+    // During the flight the pool is incoming and the tower outgoing.
+    expect(layerMode(container, 'pool')).toBe('incoming');
+    expect(layerMode(container, 'tower')).toBe('outgoing');
     await waitLeg(FLIGHT_MS);
-    expect(renderedScenes(container)).toEqual(['pool']);
+    expect(landedScenes(container)).toEqual(['pool']);
     expect(screen.getByText('Click to continue')).toBeTruthy();
     expect(screen.getByRole('button', { name: /back to the previous room/i })).toBeTruthy();
   });
@@ -123,12 +170,13 @@ describe('SARAB app', () => {
     fireEvent.click(stage);
     await waitLeg(FLIGHT_MS); // tower -> pool
     fireEvent.click(stage); // pool -> "Step inside." doorway
-    expect(renderedScenes(container)).toContain('step-inside');
-    expect(screen.getByText('Step inside.')).toBeTruthy();
+    expect(layerMode(container, 'step-inside')).toBe('incoming');
+    expect(layerMode(container, 'pool')).toBe('outgoing');
     await waitLeg(CHAPTER_MS);
-    expect(renderedScenes(container)).toContain('living');
+    expect(layerMode(container, 'living')).toBe('incoming');
+    expect(layerMode(container, 'step-inside')).toBe('outgoing');
     await waitLeg(FLIGHT_MS);
-    expect(renderedScenes(container)).toEqual(['living']);
+    expect(landedScenes(container)).toEqual(['living']);
     expect(screen.getByText('The Living Room')).toBeTruthy();
   });
 
@@ -140,17 +188,20 @@ describe('SARAB app', () => {
 
     click();
     await waitLeg(FLIGHT_MS); // pool
+    expect(landedScenes(container)).toEqual(['pool']);
     click(); // "Step inside."
     await waitLeg(CHAPTER_MS);
+    expect(layerMode(container, 'living')).toBe('incoming');
     await waitLeg(FLIGHT_MS); // living
+    expect(landedScenes(container)).toEqual(['living']);
     click(); // "Further in."
     await waitLeg(CHAPTER_MS);
-    expect(screen.getByText('Further in.')).toBeTruthy();
+    expect(layerMode(container, 'suites')).toBe('incoming');
     await waitLeg(FLIGHT_MS); // suites
-    expect(screen.getByText('The Master Suite')).toBeTruthy();
+    expect(landedScenes(container)).toEqual(['suites']);
     click();
     await waitLeg(FLIGHT_MS); // reserve
-    expect(renderedScenes(container)).toEqual(['reserve']);
+    expect(landedScenes(container)).toEqual(['reserve']);
     expect(screen.getByText('Not a mirage.')).toBeTruthy();
     expect(screen.getByText('Reserve a private viewing')).toBeTruthy();
     expect(screen.getByText('4 Bedrooms')).toBeTruthy();
@@ -162,7 +213,7 @@ describe('SARAB app', () => {
     // At the end there is nowhere further to fly to.
     click();
     await waitLeg(FLIGHT_MS);
-    expect(renderedScenes(container)).toEqual(['reserve']);
+    expect(landedScenes(container)).toEqual(['reserve']);
   });
 
   it('the back control flies to the previous room', async () => {
@@ -174,7 +225,7 @@ describe('SARAB app', () => {
     await waitLeg(FLIGHT_MS); // pool
     fireEvent.click(screen.getByRole('button', { name: /back to the previous room/i }));
     await waitLeg(FLIGHT_MS);
-    expect(renderedScenes(container)).toEqual(['tower']);
+    expect(landedScenes(container)).toEqual(['tower']);
     expect(screen.getByText('Click to step inside')).toBeTruthy();
   });
 
@@ -183,9 +234,9 @@ describe('SARAB app', () => {
     const { container } = render(<App />);
 
     fireEvent.click(screen.getByRole('link', { name: 'SUITES' }));
-    expect(renderedScenes(container)).toContain('suites');
+    expect(layerMode(container, 'suites')).toBe('incoming');
     await waitLeg(FLIGHT_MS);
-    expect(renderedScenes(container)).toEqual(['suites']);
+    expect(landedScenes(container)).toEqual(['suites']);
     expect(screen.getByText('The Master Suite')).toBeTruthy();
   });
 
@@ -195,10 +246,10 @@ describe('SARAB app', () => {
     const stage = container.querySelector('#flight') as HTMLElement;
 
     fireEvent.keyDown(stage, { key: 'ArrowRight' });
-    expect(renderedScenes(container)).toContain('pool');
+    expect(layerMode(container, 'pool')).toBe('incoming');
     await waitLeg(FLIGHT_MS);
     fireEvent.keyDown(stage, { key: 'ArrowLeft' });
     await waitLeg(FLIGHT_MS);
-    expect(renderedScenes(container)).toEqual(['tower']);
+    expect(landedScenes(container)).toEqual(['tower']);
   });
 });

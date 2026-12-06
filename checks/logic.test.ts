@@ -16,8 +16,18 @@ import {
 import {
   CHAPTER_MS,
   FLIGHT_MS,
+  OPACITY_INCOMING,
+  OPACITY_OUTGOING,
   STOPS,
+  ZOOM_BACK_IN,
+  ZOOM_BACK_OUT,
+  ZOOM_IN_DESKTOP,
+  ZOOM_IN_MOBILE,
+  ZOOM_OUT_DESKTOP,
+  ZOOM_OUT_MOBILE,
+  ZOOM_SAME_PHOTO,
   chapterBefore,
+  flightCoverageAt,
   flightReducer,
   initialFlightState,
   isStop,
@@ -161,6 +171,40 @@ describe('flight state machine', () => {
     expect(prevStop(0)).toBeNull();
     expect(isStop(2)).toBe(false);
     expect(isStop(3)).toBe(true);
+  });
+});
+
+describe('flight hand-off (no flicker)', () => {
+  it('the hand-off never dips: the stage is always fully covered by a photo', () => {
+    // The incoming is fully opaque before the outgoing starts to
+    // leave, so at every moment at least one layer is opaque and
+    // the dark stage can never show through mid-flight.
+    for (let i = 0; i <= 100; i++) {
+      const t = i / 100;
+      expect(flightCoverageAt(t)).toBeGreaterThanOrEqual(0.99);
+    }
+  });
+
+  it('the incoming is fully opaque before the outgoing starts to leave', () => {
+    const incomingDone = OPACITY_INCOMING.times[OPACITY_INCOMING.times.length - 1];
+    const outgoingStarts = OPACITY_OUTGOING.times[1];
+    expect(incomingDone).toBeLessThanOrEqual(outgoingStarts);
+  });
+
+  it('no photo scale ever drops below 1 while visible', () => {
+    // A photo scaled below 1 no longer covers the viewport and the
+    // dark stage shows at the edges — a flicker.
+    for (const s of [
+      ZOOM_IN_DESKTOP,
+      ZOOM_IN_MOBILE,
+      ZOOM_OUT_DESKTOP,
+      ZOOM_OUT_MOBILE,
+      ZOOM_BACK_IN,
+      ZOOM_BACK_OUT,
+      ZOOM_SAME_PHOTO,
+    ]) {
+      expect(s).toBeGreaterThanOrEqual(1);
+    }
   });
 });
 
