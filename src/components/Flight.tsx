@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useMemo } from 'react';
 import { motion, type Transition } from 'motion/react';
 import { asset } from '../lib/assets';
 import {
@@ -27,52 +27,33 @@ interface LayerProps {
   mode: LayerMode;
   legMs: number;
   samePhoto: boolean;
-  /** The push-in peak for this flight (forward or back). */
-  zoomCut: number;
   onNavigate: (id: string) => void;
 }
 
 /**
- * One room in the flight: photo + scrim + copy. A timed Motion
- * animation, never scroll-linked.
+ * One room's OVERLAY: scrim + copy. The photo is NOT here — there
+ * is a single photo element at the stage level (see Flight), whose
+ * source flips discretely at the cut. This layer only dissolves
+ * the tint and the text, so it can never show a second photo.
+ * (Previously each layer held its own photo and the hand-off faded
+ * the two layers' opacities over ~14ms; Motion interpolated that
+ * window and screenshots caught both photos overlapping — a
+ * double-exposure, worse on same-photo legs where the same photo
+ * sat at two different scales. The photo is out of the layers now.)
  *
- * Zoom-cut hand-off (the fix for the click flicker on phones):
- * a SINGLE photo flies. The outgoing pushes in to the cut peak over
- * the first half of the leg, fully opaque; at the midpoint the image
- * swaps instantly to the incoming room (already at the same peak
- * scale); the incoming settles over the second half. There is no
- * moment where two photos overlap with partial opacity, so a mobile
- * GPU never has to composite two large alpha-blended photos — the
- * crossfade itself was the flicker risk. (The earlier no-dip
- * crossfade was flicker-free on desktop but still flickered on the
- * user's phone.) The swap window is ~14ms — a cut, not a dimming
- * pulse. Same-photo legs (a chapter into its room) keep the no-dip
- * crossfade: the photo is identical in both layers, so the crossfade
- * is invisible and only the scrim and copy dissolve.
- * Every room's layer stays mounted for the whole visit (idle layers
- * are opacity 0 + visibility hidden), so a click never mounts a
- * fresh <img> — all photos are fetched and decoded up front.
- * No photo scale ever drops below 1 while visible, and the photo is
- * oversized 2% in CSS, so the viewport is always covered. Only the
- * landed / incoming / outgoing photos are promoted to their own GPU
- * layer (will-change) — the idle ones are not, so a phone carries
- * at most two large textures during a flight.
+ * Overlay hand-off: a photo change hard-cuts the overlay at the
+ * midpoint, in step with the photo's source swap; a same-photo leg
+ * crossfades the overlay with no dip. Idle layers are transparent
+ * and hidden, but mounted.
  */
-function FlightLayer({
-  scene,
-  mode,
-  legMs,
-  samePhoto,
-  zoomCut,
-  onNavigate,
-}: LayerProps) {
+function FlightLayer({ scene, mode, legMs, samePhoto, onNavigate }: LayerProps) {
   const isChapter = scene.kind === 'chapter';
   const dur = legMs / 1000;
 
-  // The layer itself. Photo-change legs use a zoom-cut (hidden for
-  // the first half, instant swap at the midpoint); same-photo legs
-  // use the no-dip crossfade. Idle layers are transparent and
-  // hidden, but mounted.
+  // The overlay. Photo-change legs hard-cut it at the midpoint (in
+  // step with the photo's source swap); same-photo legs crossfade
+  // it with no dip. Idle layers are transparent and hidden, but
+  // mounted.
   const incomingKeyframes = samePhoto ? OPACITY_INCOMING_SAME : OPACITY_INCOMING;
   const outgoingKeyframes = samePhoto ? OPACITY_OUTGOING_SAME : OPACITY_OUTGOING;
   const layerOpacity: number | number[] =
@@ -93,37 +74,6 @@ function FlightLayer({
             times: mode === 'incoming' ? incomingKeyframes.times : outgoingKeyframes.times,
             ease: mode === 'incoming' ? 'easeOut' : 'easeIn',
           };
-
-  // The photo: a zoom-cut. Different photo: the outgoing pushes in
-  // to the cut peak over the first half, the image swaps at the
-  // midpoint, the incoming settles from the peak over the second
-  // half. Same photo: both layers drift identically, so the
-  // crossfade is invisible. Keyframed so the start scale is explicit
-  // (an already-mounted layer does not re-apply `initial`); the jump
-  // to the first keyframe is invisible because the layer is still at
-  // opacity 0 when the flight starts. Never below 1.
-  const photoScale: number | number[] =
-    mode === 'outgoing'
-      ? samePhoto
-        ? [1, ZOOM_SAME_PHOTO]
-        : [1, zoomCut, zoomCut]
-      : mode === 'incoming'
-        ? samePhoto
-          ? [1, ZOOM_SAME_PHOTO]
-          : [zoomCut, zoomCut, 1]
-        : 1;
-  const photoTimes: number[] | undefined =
-    mode === 'landed' || mode === 'idle'
-      ? undefined
-      : samePhoto
-        ? [0, 1]
-        : [0, CUT_AT, 1];
-  const photoTransition: Transition =
-    mode === 'landed'
-      ? { duration: 0.8, ease: 'easeOut' }
-      : mode === 'idle'
-        ? { duration: 0 }
-        : { duration: dur, times: photoTimes, ease: FLIGHT_EASE };
 
   // Copy: the room's headline rises in late, once the room is
   // mostly there; a chapter line is the focus, so it comes in just
@@ -180,16 +130,6 @@ function FlightLayer({
       }}
       aria-label={scene.kind === 'hero' ? 'SARAB' : scene.title}
     >
-      <motion.div
-        className="photo"
-        initial={{ scale: 1 }}
-        animate={{ scale: photoScale }}
-        transition={photoTransition}
-        style={{ willChange: mode === 'idle' ? 'auto' : 'transform' }}
-        aria-hidden="true"
-      >
-        <img className="photo-img" src={asset(scene.img)} alt="" />
-      </motion.div>
       <div className={`scrim ${SCRIM[scene.kind]}`} />
 
       {scene.kind === 'hero' && (
@@ -279,6 +219,12 @@ function FlightLayer({
   );
 }
 
+/** One hidden <img> per unique photo, so every room is fetched and
+    decoded up front and the single visible photo's source swap at
+    the cut is instant. (The living-room photo is shared by its
+    chapter and the room, so there are 6 unique photos for 7 scenes.) */
+const UNIQUE_PHOTOS: string[] = [...new Set(SCENES.map((s) => s.img))];
+
 /**
  * The locked, click-driven camera flight.
  * One fixed full-screen stage, no scrolling: clicking the stage (or
@@ -287,16 +233,20 @@ function FlightLayer({
  * chapter lines are doorway beats inside the flight into a room,
  * and the reserve panel is the final stop.
  *
- * Every room stays mounted for the whole visit (idle layers are
- * opacity 0 + visibility hidden), so a click never mounts a fresh
- * <img> — all photos are fetched and decoded up front, and the
- * flight cannot flicker on a first paint. The hand-off is a
- * zoom-cut (a single photo flies, the image swaps instantly at peak
- * zoom), so a phone never has to composite two large photos at
- * once. Taps cannot flash a tap highlight (see index.css).
+ * The photo is a SINGLE element at the stage level (one <img>).
+ * The flight zooms it in, and at the midpoint its source flips
+ * discretely to the next room (a state change — the `cut` action —
+ * not an opacity fade), then it settles. There is never a second
+ * photo element, so two photos can never overlap: the midpoint
+ * double-exposure is impossible by construction. Every room's photo
+ * is preloaded and decoded up front (see the preload strip below),
+ * so the source swap is instant and a click never waits on a fresh
+ * image. No photo scale ever drops below 1 while visible, and the
+ * photo is oversized 2% in CSS, so the viewport is always covered.
+ * Taps cannot flash a tap highlight (see index.css).
  */
 export default function Flight({ controller }: { controller: FlightController }) {
-  const { current, incoming, outgoing, flying, legMs, zoomCut } = controller;
+  const { current, incoming, outgoing, flying, legMs, zoomCut, photo } = controller;
 
   const layers = SCENES.map((_scene, index) => {
     let mode: LayerMode = 'idle';
@@ -311,9 +261,33 @@ export default function Flight({ controller }: { controller: FlightController })
   const samePhoto =
     flying && outgoing !== null && SCENES[incoming].img === SCENES[outgoing].img;
 
+  // The single visible photo. Its source is driven by the state
+  // machine's `photo` field (flipped by the cut timer at the
+  // midpoint of the leg). The zoom is memoised on the leg — not on
+  // `photo` — so the re-render that flips the source at the cut
+  // cannot restart the zoom: the scale animation runs through the
+  // cut untouched. A photo-change leg pushes in to the cut peak and
+  // settles; a same-photo leg only drifts a little further in (the
+  // source does not change) and settles to 1 when it lands.
+  const photoSrc = asset(SCENES[photo].img);
+  const photoScale = useMemo<number | number[]>(() => {
+    if (!flying) return 1;
+    if (samePhoto) return [1, ZOOM_SAME_PHOTO];
+    return [1, zoomCut, 1];
+  }, [flying, samePhoto, zoomCut]);
+  const photoTransition = useMemo<Transition>(() => {
+    if (!flying) return { duration: 0.8, ease: 'easeOut' };
+    return {
+      duration: legMs / 1000,
+      times: samePhoto ? [0, 1] : [0, CUT_AT, 1],
+      ease: FLIGHT_EASE,
+    };
+  }, [flying, samePhoto, legMs]);
+
   // Decode every room photo up front, so a click never waits on a
-  // fresh image mount or decode. (The images are already in the DOM;
-  // decode() just makes sure the bitmaps are ready.)
+  // fresh image mount or decode. (The images are in the DOM — the
+  // visible photo plus the preload strip below — decode() just makes
+  // sure the bitmaps are ready.)
   useEffect(() => {
     const imgs = Array.from(document.querySelectorAll('#flight img'));
     for (const img of imgs) {
@@ -340,6 +314,18 @@ export default function Flight({ controller }: { controller: FlightController })
       role="group"
       aria-label="SARAB — click, or press the Right arrow key, to step inside"
     >
+      {/* The single visible photo — one element, one <img>. */}
+      <motion.div
+        className="photo"
+        initial={{ scale: 1 }}
+        animate={{ scale: photoScale }}
+        transition={photoTransition}
+        style={{ willChange: 'transform' }}
+        aria-hidden="true"
+      >
+        <img className="photo-img" src={photoSrc} alt="" />
+      </motion.div>
+
       {layers.map(({ index, mode }) => (
         <FlightLayer
           key={SCENES[index].id}
@@ -347,10 +333,17 @@ export default function Flight({ controller }: { controller: FlightController })
           mode={mode}
           legMs={legMs}
           samePhoto={samePhoto}
-          zoomCut={zoomCut}
           onNavigate={controller.goToScene}
         />
       ))}
+
+      {/* Preload every unique room photo up front (hidden), so the
+          single photo's source swap at the cut is instant. */}
+      <div className="photo-preload" aria-hidden="true">
+        {UNIQUE_PHOTOS.map((file) => (
+          <img key={file} src={asset(file)} alt="" />
+        ))}
+      </div>
 
       {!flying && current !== 0 && (
         <button
