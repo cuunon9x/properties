@@ -233,6 +233,31 @@ describe('flight hand-off (discrete swap)', () => {
     expect(jumped.current).toBe(5);
   });
 
+  it('the living → suite flight has two photo-change legs, so its zoom must restart per leg', () => {
+    // Living → suite passes through the hallway: both legs change
+    // the photo (living-room → hallway → suite), and both are
+    // forward legs, so the zoom keyframes are identical across
+    // the leg boundary. A declarative animation memoised on those
+    // keyframes would not restart — the room leg would run with
+    // the scale stalled at 1 and the source swap at its cut
+    // unmasked, so the photo just jumped ('nhảy loạn xạ' on a
+    // phone). The zoom is therefore restarted explicitly per leg
+    // (see Flight.tsx). Pool → living is different: its second
+    // leg shows the same photo, so its keyframes change there.
+    const atLiving: FlightState = { current: 3, flight: null, outgoing: null, photo: 3 };
+    const flying = flightReducer(atLiving, { type: 'advance' });
+    expect(flying.flight?.shots).toEqual([4, 5]);
+    // Leg 0 changes the photo (living-room → hallway).
+    expect(SCENES[4].img).not.toBe(SCENES[3].img);
+    // Leg 1 changes the photo again (hallway → suite).
+    expect(SCENES[5].img).not.toBe(SCENES[4].img);
+    // Pool → living, by contrast: leg 1 is the same photo.
+    const atPool: FlightState = { current: 1, flight: null, outgoing: null, photo: 1 };
+    const poolFlying = flightReducer(atPool, { type: 'advance' });
+    expect(poolFlying.flight?.shots).toEqual([2, 3]);
+    expect(SCENES[3].img).toBe(SCENES[2].img);
+  });
+
   it('the overlay hard-cuts at the same midpoint as the photo', () => {
     // The overlay (scrim + copy) is hidden before the cut and fully
     // visible after it — the same instant the single photo's source
