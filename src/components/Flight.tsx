@@ -1,7 +1,9 @@
-import { useEffect, useMemo } from 'react';
-import { motion, type Transition } from 'motion/react';
+import { useEffect, useRef } from 'react';
+import { motion, useAnimationControls, useMotionValue, type Transition } from 'motion/react';
 import { asset } from '../lib/assets';
 import {
+  CUT_AT,
+  decodePhoto,
   FLIGHT_EASE,
   OPACITY_INCOMING,
   OPACITY_OUTGOING,
@@ -239,20 +241,53 @@ const UNIQUE_PHOTOS: string[] = [...new Set(SCENES.map((s) => s.img))];
  *     and zooms OUT to scale 1, revealing the full room — as if
  *     the drone has entered and the camera settles to show the
  *     whole living room / suite.
- *   - The photo element is keyed by the leg's shot, so it
- *     remounts (fresh, scale 1) at every leg boundary and the
- *     zoom restarts cleanly — even when two legs in a row change
- *     the photo with the same peak (living → suite: hallway, then
- *     suite). The scale keyframes are memoised on the leg — never
- *     on the photo — so the re-render that flips the source at
- *     the peak cannot restart the zoom.
- * Every room's photo is preloaded and decoded up front (see the
- * preload strip below), and the incoming photo is decoded again
- * when its leg starts, so the reveal never waits on a decode and
- * never shows a blank. No photo scale ever drops below 1 while
- * visible, and the photos are oversized 2% in CSS, so the
- * viewport is always covered. Taps cannot flash a tap highlight
- * (see index.css).
+ *
+ * The zoom is driven IMPERATIVELY by animation controls and
+ * restarted explicitly at the start of EVERY leg — keyed on the
+ * leg (`incoming`), never on `photo` — so the zoom runs
+ * continuously through the cut and restarts cleanly at a leg
+ * boundary, and so it provably runs at all. (Why imperative: the
+ * zoom used to be declarative `animate` / `transition` props on
+ * a remounting element, with a per-segment `ease` array in the
+ * transition. On the user's laptop Chrome the scale NEVER rendered
+ * — the photo was never caught above 1.2x across ~7 mid-flight
+ * samples, so the midpoint swap was an unmasked hard cut, the
+ * 'chập chờn loạn xạ'. The same declarative props DO drive the
+ * scale in jsdom, and the overlay (declarative, stable key, single
+ * string ease) DOES animate in a real browser, and the -VERSE
+ * flights (imperative `animate()`, single ease) DO fly — so the
+ * failure is specific to the remount + declarative keyframe path
+ * with a nested ease array, which real Chrome's WAAPI path does
+ * not apply. The imperative `start()` calls below each pass a
+ * SINGLE ease (never a nested array), exactly like -VERSE, and
+ * are triggered explicitly per leg, so the zoom does not depend
+ * on declarative prop changes that may not fire.)
+ *
+ * Two phases, one `start()` call each (each with a single ease):
+ *   - Phase 1, at leg start: fly in deep, `[from, peak]` over the
+ *     first half of the leg, with the fly-in ease. `from` is the
+ *     LIVE scale (`scaleMV.get()`), so a leg boundary never snaps.
+ *   - Phase 2, when the cut fires (the photo flips to the incoming
+ *     shot): reveal, `[live, 1]` over the second half, with the
+ *     reveal ease. It starts from the live scale, so a delayed cut
+ *     (waiting on a decode) never snaps either.
+ * A same-photo leg (chapter → its room) has no cut and no reveal:
+ * it only drifts a little further in, in one call.
+ *
+ * The photo element is STABLE (no `key` — it never remounts), so
+ * the imperative animation is never reset by a re-render. The
+ * source flips (the `cut` action) only change the <img> src, which
+ * cannot restart or cancel the scale animation.
+ *
+ * The midpoint swap is gated on the incoming photo being decoded
+ * (see lib/flight.ts): the source never flips while the photo is
+ * still pending, so the stage never shows a black frame. Every
+ * room's photo is decoded up front (see the preload below), and
+ * the incoming photo is decoded again when its leg starts, so the
+ * reveal never waits on a decode and never shows a blank. No photo
+ * scale ever drops below 1 while visible, and the photos are
+ * oversized 2% in CSS, so the viewport is always covered. Taps
+ * cannot flash a tap highlight (see index.css).
  */
 export default function Flight({ controller }: { controller: FlightController }) {
   const { current, incoming, outgoing, flying, legMs, scaleKeyframes, photo } = controller;
@@ -268,52 +303,81 @@ export default function Flight({ controller }: { controller: FlightController })
     return { index, mode };
   });
 
-  // The single photo: the room the camera is in (or flying into).
-  // Keyed by the leg's shot, so it remounts (fresh, scale 1) at
-  // every leg boundary and the zoom restarts cleanly. The scale
-  // keyframes are memoised on the leg — never on the photo — so
-  // the re-render that flips the source at the peak cannot restart
-  // the zoom. When landed it settles gently to scale 1.
+  // The single visible photo. Its source is driven by the state
+  // machine's `photo` field (flipped by the cut at the midpoint of
+  // the leg). The zoom is driven IMPERATIVELY by animation controls
+  // and restarted at the start of EVERY leg — keyed on the leg
+  // (`incoming`), never on `photo` — so the zoom runs continuously
+  // through the cut and restarts cleanly at a leg boundary, and so
+  // it provably runs at all (see the header comment for why the
+  // declarative form did not render in a real Chrome).
   const photoSrc = asset(SCENES[photo].img);
-  const scaleAnimate = flying ? scaleKeyframes.values : 1;
-  const scaleTransition: Transition = useMemo<Transition>(() => {
-    if (!flying) return { duration: 0.8, ease: 'easeOut' };
-    return {
-      duration: legMs / 1000,
-      times: scaleKeyframes.times,
-      ease: scaleKeyframes.eases,
-    };
-  }, [flying, legMs, scaleKeyframes]);
+  const samePhoto =
+    flying && outgoing !== null && SCENES[incoming].img === SCENES[outgoing].img;
+  const scaleMV = useMotionValue(1);
+  const photoControls = useAnimationControls();
+
+  // Phase 1 — fly in (or drift). Restarted explicitly at the start
+  // of EVERY leg. Each `start()` passes a SINGLE ease (never a
+  // nested ease array): the fly-in ease for a photo-change leg, the
+  // drift ease for a same-photo leg. Starts from the LIVE scale, so
+  // a leg boundary never snaps even if the timers drift.
+  // When landed, settle gently to scale 1.
+  useEffect(() => {
+    if (!flying) {
+      photoControls.start({ scale: 1 }, { duration: 0.8, ease: 'easeOut' });
+      return;
+    }
+    const dur = legMs / 1000;
+    const from = scaleMV.get();
+    const peak = scaleKeyframes.values[1];
+    if (samePhoto) {
+      photoControls.start(
+        { scale: [from, peak] },
+        { duration: dur, ease: scaleKeyframes.eases[0] },
+      );
+    } else {
+      photoControls.start(
+        { scale: [from, peak] },
+        { duration: dur * CUT_AT, ease: scaleKeyframes.eases[0] },
+      );
+    }
+    // The zoom restarts when the LEG changes (`incoming`) or the
+    // flight starts/lands (`flying`) — never at the cut, which
+    // only flips `photo` (the source). So the zoom runs through
+    // the cut untouched.
+  }, [flying, incoming, samePhoto, legMs, scaleKeyframes, photoControls, scaleMV]);
+
+  // Phase 2 — reveal. When the cut fires (the photo flips to the
+  // incoming shot at the deep-zoom peak), zoom out to reveal the
+  // room. Starts from the LIVE scale, so a cut delayed by a decode
+  // never snaps. A same-photo leg has no cut, so there is no
+  // Phase 2 for it.
+  const prevPhotoRef = useRef(photo);
+  useEffect(() => {
+    const prev = prevPhotoRef.current;
+    prevPhotoRef.current = photo;
+    if (!flying || samePhoto) return;
+    if (photo === incoming && prev !== incoming) {
+      const dur = legMs / 1000;
+      photoControls.start(
+        { scale: [scaleMV.get(), 1] },
+        { duration: dur * (1 - CUT_AT), ease: scaleKeyframes.eases[1] },
+      );
+    }
+  }, [photo, flying, incoming, samePhoto, legMs, scaleKeyframes, photoControls, scaleMV]);
 
   // Decode every room photo up front, so a click never waits on a
-  // fresh image mount or decode. (The images are in the DOM — the
-  // visible photos plus the preload strip below — decode() just
-  // makes sure the bitmaps are ready.)
+  // fresh decode and the midpoint swap never shows a black frame.
+  // (The images are in the DOM — the visible photo plus the preload
+  // strip below — decodePhoto() makes sure the bitmaps are ready.
+  // The leg driver in lib/flight.ts decodes the incoming photo
+  // again when its leg starts, so the swap is gated on it.)
   useEffect(() => {
-    const imgs = Array.from(document.querySelectorAll('#flight img'));
-    for (const img of imgs) {
-      const el = img as HTMLImageElement;
-      if (typeof el.decode === 'function') {
-        el.decode().catch(() => {});
-      }
+    for (const file of UNIQUE_PHOTOS) {
+      decodePhoto(asset(file));
     }
   }, []);
-
-  // Decode the incoming room's photo when a leg starts, so the
-  // reveal (which zooms out from the deep-zoom peak) never shows
-  // a blank. The images are already decoded on mount; this is a
-  // cheap re-decode (the URL is cached) that covers a bitmap
-  // evicted under memory pressure on a phone — if the next image
-  // were not decoded when the source flips at the peak, the
-  // reveal would paint blank for a frame and the view would jump.
-  useEffect(() => {
-    if (!flying) return;
-    const img = new Image();
-    img.src = asset(SCENES[incoming].img);
-    if (typeof img.decode === 'function') {
-      img.decode().catch(() => {});
-    }
-  }, [flying, incoming]);
 
   const hint =
     !flying && current !== SCENES.length - 1
@@ -331,19 +395,18 @@ export default function Flight({ controller }: { controller: FlightController })
       role="group"
       aria-label="SARAB — click, or press the Right arrow key, to step inside"
     >
-      {/* The single photo — the room the camera is in. Keyed by
-          the leg's shot so it remounts at every leg boundary; the
-          source flips to the next room at the deep-zoom peak
-          (the leg's midpoint), and the scale animation runs
-          through that flip untouched. Fully opaque at all times:
-          no opacity animation, so two photos can never blend. */}
+      {/* The single photo — the room the camera is in. STABLE: no
+          `key`, so it never remounts and the imperative zoom is
+          never reset by a re-render. The source flips to the next
+          room at the deep-zoom peak (the leg's midpoint), and the
+          scale animation runs through that flip untouched, because
+          it is driven by `photoControls` (see above), not by
+          declarative props. Fully opaque at all times: no opacity
+          animation, so two photos can never blend. */}
       <motion.div
-        key={incoming}
         className="photo"
-        initial={{ scale: 1 }}
-        animate={{ scale: scaleAnimate }}
-        transition={scaleTransition}
-        style={{ willChange: 'transform' }}
+        animate={photoControls}
+        style={{ scale: scaleMV, willChange: 'transform' }}
         aria-hidden="true"
       >
         <img className="photo-img" src={photoSrc} alt="" />
