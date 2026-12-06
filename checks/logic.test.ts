@@ -28,8 +28,7 @@ import {
   ZOOM_CUT_MOBILE,
   ZOOM_SAME_PHOTO,
   chapterBefore,
-  flightCoverageAt,
-  flightCoverageSameAt,
+  coverageAt,
   flightReducer,
   initialFlightState,
   isStop,
@@ -68,7 +67,7 @@ describe('flight state machine', () => {
   });
 
   it('advance from the pool passes through the "Step inside." doorway into the living room', () => {
-    const atPool: FlightState = { current: 1, flight: null, outgoing: null };
+    const atPool: FlightState = { current: 1, flight: null, outgoing: null, photo: 1 };
     const s = flightReducer(atPool, { type: 'advance' });
     expect(s.flight?.shots).toEqual([2, 3]);
     expect(s.flight?.destination).toBe(3);
@@ -76,7 +75,7 @@ describe('flight state machine', () => {
   });
 
   it('a chapter leg lands on the room when it completes', () => {
-    const atPool: FlightState = { current: 1, flight: null, outgoing: null };
+    const atPool: FlightState = { current: 1, flight: null, outgoing: null, photo: 1 };
     const flying = flightReducer(atPool, { type: 'advance' });
     const mid = flightReducer(flying, { type: 'completeLeg' });
     expect(mid.flight?.legIndex).toBe(1);
@@ -88,25 +87,25 @@ describe('flight state machine', () => {
   });
 
   it('advance from the living room passes through the hallway into the suite', () => {
-    const atLiving: FlightState = { current: 3, flight: null, outgoing: null };
+    const atLiving: FlightState = { current: 3, flight: null, outgoing: null, photo: 3 };
     const s = flightReducer(atLiving, { type: 'advance' });
     expect(s.flight?.shots).toEqual([4, 5]);
     expect(s.flight?.destination).toBe(5);
   });
 
   it('advance from the suite flies straight to the reserve panel', () => {
-    const atSuites: FlightState = { current: 5, flight: null, outgoing: null };
+    const atSuites: FlightState = { current: 5, flight: null, outgoing: null, photo: 5 };
     const s = flightReducer(atSuites, { type: 'advance' });
     expect(s.flight?.shots).toEqual([6]);
   });
 
   it('advance at the reserve panel does nothing', () => {
-    const atReserve: FlightState = { current: 6, flight: null, outgoing: null };
+    const atReserve: FlightState = { current: 6, flight: null, outgoing: null, photo: 6 };
     expect(flightReducer(atReserve, { type: 'advance' })).toBe(atReserve);
   });
 
   it('a click during a flight is ignored', () => {
-    const atPool: FlightState = { current: 1, flight: null, outgoing: null };
+    const atPool: FlightState = { current: 1, flight: null, outgoing: null, photo: 1 };
     const flying = flightReducer(atPool, { type: 'advance' });
     expect(flightReducer(flying, { type: 'advance' })).toBe(flying);
     expect(flightReducer(flying, { type: 'back' })).toBe(flying);
@@ -114,12 +113,12 @@ describe('flight state machine', () => {
   });
 
   it('back flies straight to the previous room, skipping chapters', () => {
-    const atLiving: FlightState = { current: 3, flight: null, outgoing: null };
+    const atLiving: FlightState = { current: 3, flight: null, outgoing: null, photo: 3 };
     const s = flightReducer(atLiving, { type: 'back' });
     expect(s.flight?.shots).toEqual([1]);
     expect(s.flight?.direction).toBe('back');
     expect(s.flight?.destination).toBe(1);
-    const atSuites: FlightState = { current: 5, flight: null, outgoing: null };
+    const atSuites: FlightState = { current: 5, flight: null, outgoing: null, photo: 5 };
     expect(flightReducer(atSuites, { type: 'back' }).flight?.shots).toEqual([3]);
   });
 
@@ -132,7 +131,7 @@ describe('flight state machine', () => {
     expect(s.flight?.shots).toEqual([5]);
     expect(s.flight?.direction).toBe('forward');
     const back = flightReducer(
-      { current: 5, flight: null, outgoing: null },
+      { current: 5, flight: null, outgoing: null, photo: 5 },
       { type: 'goTo', target: 0 },
     );
     expect(back.flight?.shots).toEqual([0]);
@@ -140,7 +139,7 @@ describe('flight state machine', () => {
   });
 
   it('a nav jump to the room you are in does nothing', () => {
-    const atLiving: FlightState = { current: 3, flight: null, outgoing: null };
+    const atLiving: FlightState = { current: 3, flight: null, outgoing: null, photo: 3 };
     expect(flightReducer(atLiving, { type: 'goTo', target: 3 })).toBe(atLiving);
   });
 
@@ -177,44 +176,85 @@ describe('flight state machine', () => {
   });
 });
 
-describe('flight hand-off (no flicker)', () => {
-  it('the zoom-cut swaps in one instant: the stage is fully covered except for a ~14ms cut', () => {
-    // The incoming stays hidden for the first half, swaps in at the
-    // midpoint, and the outgoing leaves at the same instant — a
-    // single photo is ever visible, so a mobile GPU never composites
-    // two large alpha-blended photos. The only dip is the cut window
-    // itself (~14ms, under one frame): a cut, not a dimming pulse.
-    const dipped: number[] = [];
-    for (let i = 0; i <= 1000; i++) {
-      const t = i / 1000;
-      if (flightCoverageAt(t) < 0.99) dipped.push(t);
-    }
-    // The cut exists (the swap is real) but is brief and confined
-    // to the midpoint.
-    expect(dipped.length).toBeGreaterThan(0);
-    expect(dipped.length).toBeLessThanOrEqual(20);
-    for (const t of dipped) {
-      expect(t).toBeGreaterThanOrEqual(CUT_AT - 0.005);
-      expect(t).toBeLessThanOrEqual(CUT_AT + CUT_WINDOW + 0.005);
-    }
+describe('flight hand-off (discrete swap)', () => {
+  it('the stage shows exactly one photo at a time', () => {
+    // The state machine carries a single `photo` scene index — the
+    // stage holds one visible photo element, never a pair of layers
+    // with opacities, so two photos can never both be visible.
+    expect(initialFlightState.photo).toBe(0);
+    const flying = flightReducer(initialFlightState, { type: 'advance' });
+    expect(flying.photo).toBe(0);
+    expect(SCENES[flying.photo].id).toBe('tower');
   });
 
-  it('the swap is instant: the incoming is opaque and the outgoing gone by the cut', () => {
-    const after = CUT_AT + CUT_WINDOW;
-    expect(keyframeValueAt(OPACITY_INCOMING.values, OPACITY_INCOMING.times, after)).toBe(1);
-    expect(keyframeValueAt(OPACITY_OUTGOING.values, OPACITY_OUTGOING.times, after)).toBe(0);
+  it('the cut flips the photo discretely at the midpoint, with no intermediate', () => {
+    const flying = flightReducer(initialFlightState, { type: 'advance' });
+    // Before the cut the photo is still the outgoing room.
+    expect(flying.photo).toBe(0);
+    const cut = flightReducer(flying, { type: 'cut', legIndex: 0 });
+    // After the cut the photo is the incoming room — one step, no
+    // value in between (there is no opacity fade to interpolate).
+    expect(cut.photo).toBe(1);
+    // A cut for a leg that already finished does nothing.
+    expect(flightReducer(cut, { type: 'cut', legIndex: 99 })).toBe(cut);
+    // A cut with no flight does nothing.
+    expect(flightReducer(initialFlightState, { type: 'cut', legIndex: 0 })).toBe(
+      initialFlightState,
+    );
+  });
+
+  it('the photo follows the journey through chapter doorways', () => {
+    // pool -> "Step inside." doorway: the cut flips the photo to
+    // the living-room photo; the room leg that follows shows the
+    // same photo, so its cut changes the scene but not the image.
+    const atPool: FlightState = { current: 1, flight: null, outgoing: null, photo: 1 };
+    const flying = flightReducer(atPool, { type: 'advance' });
+    expect(flying.photo).toBe(1);
+    const cutChapter = flightReducer(flying, { type: 'cut', legIndex: 0 });
+    expect(cutChapter.photo).toBe(2);
+    const mid = flightReducer(cutChapter, { type: 'completeLeg' });
+    expect(mid.photo).toBe(2);
+    const cutRoom = flightReducer(mid, { type: 'cut', legIndex: 1 });
+    expect(cutRoom.photo).toBe(3);
+    expect(SCENES[cutRoom.photo].img).toBe(SCENES[2].img);
+    const landed = flightReducer(cutRoom, { type: 'completeLeg' });
+    expect(landed.current).toBe(3);
+    expect(landed.photo).toBe(3);
+  });
+
+  it('back and nav jumps move the photo discretely too', () => {
+    const atLiving: FlightState = { current: 3, flight: null, outgoing: null, photo: 3 };
+    const back = flightReducer(atLiving, { type: 'back' });
+    expect(back.photo).toBe(3);
+    const cutBack = flightReducer(back, { type: 'cut', legIndex: 0 });
+    expect(cutBack.photo).toBe(1);
+    const jumped = flightReducer(initialFlightState, { type: 'jump', target: 5 });
+    expect(jumped.photo).toBe(5);
+    expect(jumped.current).toBe(5);
+  });
+
+  it('the overlay hard-cuts at the same midpoint as the photo', () => {
+    // The overlay (scrim + copy) is hidden before the cut and fully
+    // visible after it — the same instant the single photo's source
+    // swaps — so the scrim change is masked by the photo cut.
     const before = CUT_AT - 0.01;
     expect(keyframeValueAt(OPACITY_INCOMING.values, OPACITY_INCOMING.times, before)).toBe(0);
     expect(keyframeValueAt(OPACITY_OUTGOING.values, OPACITY_OUTGOING.times, before)).toBe(1);
+    const after = CUT_AT + CUT_WINDOW;
+    expect(keyframeValueAt(OPACITY_INCOMING.values, OPACITY_INCOMING.times, after)).toBe(1);
+    expect(keyframeValueAt(OPACITY_OUTGOING.values, OPACITY_OUTGOING.times, after)).toBe(0);
   });
 
-  it('the same-photo hand-off never dips (identical pixels crossfade)', () => {
-    // A chapter into its room shows the same photo in both layers,
-    // so the crossfade is invisible — only the scrim and copy
-    // dissolve — and the stage is always fully covered.
+  it('the same-photo overlay never dips', () => {
+    // A chapter into its room dissolves only the overlay (the photo
+    // is a single element showing the same image), and the overlay
+    // crossfade is no-dip: the incoming is fully opaque before the
+    // outgoing leaves.
     for (let i = 0; i <= 100; i++) {
       const t = i / 100;
-      expect(flightCoverageSameAt(t)).toBeGreaterThanOrEqual(0.99);
+      expect(coverageAt(OPACITY_INCOMING_SAME, OPACITY_OUTGOING_SAME, t)).toBeGreaterThanOrEqual(
+        0.99,
+      );
     }
     const incomingDone =
       OPACITY_INCOMING_SAME.times[OPACITY_INCOMING_SAME.times.length - 1];
