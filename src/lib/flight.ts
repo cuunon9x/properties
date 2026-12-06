@@ -44,6 +44,41 @@
 
 import { useCallback, useEffect, useMemo, useReducer, useState } from 'react';
 import { SCENES, sceneById } from '../data/scenes';
+import { asset } from './assets';
+
+/** Promise-based setTimeout, for the async leg driver. */
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    window.setTimeout(resolve, ms);
+  });
+}
+
+/**
+ * Decode the photo at `url` (a full asset URL, as the <img> src).
+ * Resolves when the bitmap is ready. Never rejects: a failed decode
+ * (or a browser without decode(), like jsdom) resolves immediately,
+ * so awaiting it can never hang the flight — the caller proceeds
+ * and the browser decodes on demand. Each call is independent (a
+ * fresh Image), so a test can stub decode() freely.
+ */
+export function decodePhoto(url: string): Promise<void> {
+  return new Promise<void>((resolve) => {
+    try {
+      const img = new Image();
+      img.src = url;
+      if (typeof img.decode === 'function') {
+        img.decode().then(
+          () => resolve(),
+          () => resolve(),
+        );
+      } else {
+        resolve();
+      }
+    } catch {
+      resolve();
+    }
+  });
+}
 
 /** One timed drone flight into a room. Slightly longer than the
     old 1600ms, for a cinematic drone feel. */
@@ -425,13 +460,12 @@ export function usePrefersReducedMotion(): boolean {
 
 /**
  * The locked flight, owned by the App: the nav jumps and the stage
- * click/keyboard all drive this one controller. One leg = one
- * timer, plus a cut timer that flips the photo at the pass-through
- * (the deep-zoom peak, the leg's midpoint); when the leg's time is
- * up the flight moves to its next shot (or lands). The timers are
- * the clock — the Motion animation runs on the same duration, so
- * they stay in step. Reduced motion jumps instantly instead of
- * flying.
+ * click/keyboard all drive this one controller. One leg = one async
+ * driver (see below): wait for the midpoint, wait for the incoming
+ * photo to be decoded, flip the source at the pass-through, wait
+ * for the reveal, then complete the leg. The Motion scale animation
+ * runs on the same durations, so they stay in step. Reduced motion
+ * jumps instantly instead of flying.
  */
 export function useFlight(): FlightController {
   const [state, dispatch] = useReducer(flightReducer, initialFlightState);
@@ -456,25 +490,46 @@ export function useFlight(): FlightController {
     [direction, samePhoto, mobile],
   );
 
+  // The leg driver: one async sequence per leg — wait for the
+  // midpoint (the pass-through), wait for the incoming photo to be
+  // decoded, flip the source, wait for the reveal, then complete
+  // the leg. The cut is GATED on the decode: the source never flips
+  // while the incoming photo is still pending, so the stage never
+  // shows a black frame. (The old code flipped the source on a bare
+  // timer at the midpoint, and the pre-decode at leg start was
+  // fire-and-forget — on the user's laptop the living-room photo
+  // was still loading at the swap, so the whole stage went black
+  // for a moment.) The leg extends by however long the decode takes
+  // past the midpoint — normally ~0ms, because the photo was decoded
+  // at mount — so the reveal always starts after the flip, and the
+  // leg always completes after the reveal. The cut and the leg
+  // completion are in one sequence, so the cut can never fire after
+  // the leg already completed (which would leave the photo wrong).
   useEffect(() => {
     if (!state.flight) return;
-    const t = window.setTimeout(() => dispatch({ type: 'completeLeg' }), legMs);
-    return () => window.clearTimeout(t);
-  }, [state.flight, legMs]);
-
-  // The pass-through: at the leg's midpoint the photo is at its
-  // deep-zoom peak, so the source flips to the incoming shot
-  // exactly when the image is most abstract. The legIndex guards
-  // the cut against a stale timer firing after the leg finished.
-  useEffect(() => {
-    if (!state.flight) return;
+    let cancelled = false;
     const legIndex = state.flight.legIndex;
-    const t = window.setTimeout(
-      () => dispatch({ type: 'cut', legIndex }),
-      legMs * CUT_AT,
-    );
-    return () => window.clearTimeout(t);
-  }, [state.flight, legMs]);
+    const ms = legMs;
+    const shot = incoming;
+    // Start decoding the incoming photo at leg start. (It was
+    // already decoded at mount; this is a cheap re-decode that
+    // covers a bitmap evicted under memory pressure.)
+    const decoded = decodePhoto(asset(SCENES[shot].img));
+    const run = async () => {
+      await sleep(ms * CUT_AT);
+      if (cancelled) return;
+      await decoded;
+      if (cancelled) return;
+      dispatch({ type: 'cut', legIndex });
+      await sleep(ms * (1 - CUT_AT));
+      if (cancelled) return;
+      dispatch({ type: 'completeLeg' });
+    };
+    run();
+    return () => {
+      cancelled = true;
+    };
+  }, [state.flight, legMs, incoming]);
 
   const advance = useCallback(() => {
     if (reduced) {
