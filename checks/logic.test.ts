@@ -15,19 +15,21 @@ import {
 } from '../src/data/scenes';
 import {
   CHAPTER_MS,
+  CUT_AT,
+  DRONE_DRIFT_EASE,
+  DRONE_IN_EASE,
+  DRONE_OUT_EASE,
+  DRONE_PEAK_BACK,
+  DRONE_PEAK_DESKTOP,
+  DRONE_PEAK_MOBILE,
   FLIGHT_MS,
   OPACITY_INCOMING,
   OPACITY_OUTGOING,
-  REVEAL_EASE,
-  REVEAL_SCALE,
-  REVEAL_START,
   STOPS,
-  ZOOM_CUT_BACK,
-  ZOOM_CUT_DESKTOP,
-  ZOOM_CUT_MOBILE,
   ZOOM_SAME_PHOTO,
   chapterBefore,
   coverageAt,
+  droneScaleKeyframes,
   flightReducer,
   initialFlightState,
   isStop,
@@ -65,7 +67,7 @@ describe('flight state machine', () => {
     expect(s.outgoing).toBe(0);
   });
 
-  it('advance from the pool passes through the "Step inside." doorway into the living room', () => {
+  it('advance from the pool passes through the "Step inside." pass-through into the living room', () => {
     const atPool: FlightState = { current: 1, flight: null, outgoing: null, photo: 1 };
     const s = flightReducer(atPool, { type: 'advance' });
     expect(s.flight?.shots).toEqual([2, 3]);
@@ -175,88 +177,116 @@ describe('flight state machine', () => {
   });
 });
 
-describe('doorway reveal', () => {
-  it('the reveal starts small and grows to full screen', () => {
-    // The next room's photo starts as a small centred doorway and
-    // scales up to fill the screen over the leg — a continuous
-    // scale, not a cut. The start is small but visible (a doorway,
-    // not a dot), and the end is exactly full-screen.
-    expect(REVEAL_START).toBeGreaterThan(0);
-    expect(REVEAL_START).toBeLessThan(1);
-    expect(keyframeValueAt(REVEAL_SCALE.values, REVEAL_SCALE.times, 0)).toBe(REVEAL_START);
-    expect(keyframeValueAt(REVEAL_SCALE.values, REVEAL_SCALE.times, 1)).toBe(1);
-    // It only grows — never shrinks — through the leg.
-    let prev = REVEAL_START;
+describe('drone fly-in', () => {
+  it('the drone flies in deep, then zooms out to reveal', () => {
+    // A photo-change leg flies in deep (scale 1 → ~2.2), passes
+    // through at the peak, and reveals by zooming out to 1. A
+    // shallow zoom (1.25) reads as a slideshow; ~2.2 reads as a
+    // drone flying into the building.
+    const fwd = droneScaleKeyframes('forward', false, false);
+    expect(fwd.values).toEqual([1, DRONE_PEAK_DESKTOP, 1]);
+    expect(fwd.times).toEqual([0, CUT_AT, 1]);
+    expect(DRONE_PEAK_DESKTOP).toBeGreaterThanOrEqual(2.0);
+    expect(keyframeValueAt(fwd.values, fwd.times, 0)).toBe(1);
+    expect(keyframeValueAt(fwd.values, fwd.times, CUT_AT)).toBe(DRONE_PEAK_DESKTOP);
+    expect(keyframeValueAt(fwd.values, fwd.times, 1)).toBe(1);
+    // Mobile is slightly shallower, so the peak stays recognisable.
+    const mob = droneScaleKeyframes('forward', false, true);
+    expect(mob.values[1]).toBe(DRONE_PEAK_MOBILE);
+    expect(DRONE_PEAK_MOBILE).toBeGreaterThanOrEqual(2.0);
+    expect(DRONE_PEAK_MOBILE).toBeLessThanOrEqual(DRONE_PEAK_DESKTOP);
+    // The scale only rises to the peak, then only falls.
+    let prev = 1;
     for (let i = 1; i <= 100; i++) {
       const t = i / 100;
-      const v = keyframeValueAt(REVEAL_SCALE.values, REVEAL_SCALE.times, t);
-      expect(v).toBeGreaterThanOrEqual(prev);
+      const v = keyframeValueAt(fwd.values, fwd.times, t);
+      if (t <= CUT_AT) {
+        expect(v).toBeGreaterThanOrEqual(prev);
+      } else {
+        expect(v).toBeLessThanOrEqual(prev);
+      }
       prev = v;
     }
   });
 
-  it('the reveal is scale-only: the photo never fades', () => {
-    // The photo hand-off is defined purely by scale (REVEAL_SCALE).
-    // The only opacity keyframes in the flight are the OVERLAY's
-    // (scrim + copy) — the photos are never given an opacity, so
-    // they can never blend into a muddy double-exposure. The reveal
-    // is fully opaque from the moment it appears.
-    expect(REVEAL_SCALE.values.length).toBe(2);
-    expect(REVEAL_SCALE.values[0]).toBe(REVEAL_START);
-    expect(REVEAL_SCALE.values[1]).toBe(1);
-    // The overlay (the only thing that fades) is a tint and text,
-    // not a photo — its keyframes are separate from the reveal's.
-    expect(OPACITY_INCOMING.values).not.toEqual(REVEAL_SCALE.values);
-    expect(OPACITY_OUTGOING.values).not.toEqual(REVEAL_SCALE.values);
+  it('the swap happens at the peak', () => {
+    // The pass-through is at CUT_AT — exactly where the scale
+    // peaks — so the content change happens when the image is
+    // most abstract. The scale keyframes put their peak there too.
+    expect(CUT_AT).toBe(0.5);
+    const fwd = droneScaleKeyframes('forward', false, false);
+    expect(fwd.times[1]).toBe(CUT_AT);
+    expect(keyframeValueAt(fwd.values, fwd.times, CUT_AT)).toBe(fwd.values[1]);
+    // A same-photo leg has no peak and no swap — it only drifts.
+    const same = droneScaleKeyframes('forward', true, false);
+    expect(same.values).toEqual([1, ZOOM_SAME_PHOTO]);
+    expect(same.times).toEqual([0, 1]);
   });
 
-  it('the current photo keeps zooming while the reveal grows', () => {
-    // The base photo zooms in for the whole leg (scale 1 → peak)
-    // while the next room grows over it, so the frame is always
-    // in motion — no stop-start. The peaks are all above 1.
-    for (const s of [ZOOM_CUT_DESKTOP, ZOOM_CUT_MOBILE, ZOOM_CUT_BACK]) {
-      expect(s).toBeGreaterThan(1);
-    }
-    expect(ZOOM_SAME_PHOTO).toBeGreaterThan(1);
-    // The reveal and the base zoom share one leg and one ease, so
-    // they move together for the whole flight.
-    expect(REVEAL_EASE.length).toBe(4);
+  it('the photo flips discretely at the pass-through, with no intermediate', () => {
+    // The swap is a single-photo-element src flip at the peak —
+    // one state change, no opacity, no overlap — so a
+    // double-exposure is impossible by construction. A stale cut
+    // (a timer firing after its leg finished) is a no-op.
+    const atPool: FlightState = { current: 1, flight: null, outgoing: null, photo: 1 };
+    const flying = flightReducer(atPool, { type: 'advance' });
+    expect(flying.photo).toBe(1);
+    const cut = flightReducer(flying, { type: 'cut', legIndex: 0 });
+    expect(cut.photo).toBe(2);
+    expect(cut.flight?.legIndex).toBe(0);
+    // A cut for the wrong leg is ignored.
+    expect(flightReducer(flying, { type: 'cut', legIndex: 1 })).toBe(flying);
+    expect(flightReducer(cut, { type: 'cut', legIndex: 0 })).toBe(cut);
+    // A cut on a same-photo leg changes nothing (same image).
+    const mid = flightReducer(flying, { type: 'completeLeg' });
+    expect(mid.photo).toBe(2);
+    const sameCut = flightReducer(mid, { type: 'cut', legIndex: 1 });
+    expect(sameCut).toBe(mid);
+    expect(sameCut.photo).toBe(2);
   });
 
-  it('the reveal covers the current photo completely by the end', () => {
-    // At t=1 the reveal is at scale 1 — full-screen (with the
-    // -2% overscan in CSS) — so the current photo is fully covered
-    // and the reveal becomes the photo the user is standing in.
-    expect(keyframeValueAt(REVEAL_SCALE.values, REVEAL_SCALE.times, 1)).toBe(1);
-    // The reveal's end scale matches the base's full-screen scale.
-    expect(REVEAL_SCALE.values[1]).toBe(1);
-  });
-
-  it('the reveal ease is a gentle ease-in-out, not a jumpy ease-out', () => {
-    // A symmetric ease-in-out: it accelerates into the doorway and
-    // decelerates as the room fills the screen. The strong
-    // ease-out ([0.19, 1, 0.22, 1]) is kept only for the panel and
-    // copy, not for the photo.
-    const [x1, y1, x2, y2] = REVEAL_EASE;
+  it('the fly-in accelerates and the reveal decelerates', () => {
+    // The fly-in is an ease-in (it starts flat, y1 = 0, so the
+    // camera picks up speed as it approaches the building) and
+    // the reveal is an ease-out (it ends flat, y2 = 1, so the
+    // drone slows as it arrives and the room is revealed gently).
+    // They are different eases for the two halves of the flight.
+    expect(DRONE_IN_EASE[1]).toBe(0);
+    expect(DRONE_OUT_EASE[3]).toBe(1);
+    expect(DRONE_IN_EASE).not.toEqual(DRONE_OUT_EASE);
+    const fwd = droneScaleKeyframes('forward', false, false);
+    expect(fwd.eases).toEqual([DRONE_IN_EASE, DRONE_OUT_EASE]);
+    // The same-photo drift is a gentle symmetric ease-in-out.
+    const [x1, y1, x2, y2] = DRONE_DRIFT_EASE;
     expect(y1).toBe(0);
     expect(y2).toBe(1);
-    // Symmetric: x1 + x2 === 1, so the acceleration and the
-    // deceleration mirror each other.
     expect(x1 + x2).toBeCloseTo(1, 10);
-    expect(REVEAL_EASE).not.toEqual([0.19, 1, 0.22, 1]);
+  });
+
+  it('back is a shallower pass-through', () => {
+    // Backing out of a room is a shallower pass-through than
+    // plunging in: the drone ducks back through the doorway it
+    // entered, rather than flying deep again.
+    expect(DRONE_PEAK_BACK).toBeGreaterThan(1);
+    expect(DRONE_PEAK_BACK).toBeLessThan(DRONE_PEAK_DESKTOP);
+    expect(DRONE_PEAK_BACK).toBeLessThan(DRONE_PEAK_MOBILE);
+    const back = droneScaleKeyframes('back', false, false);
+    expect(back.values).toEqual([1, DRONE_PEAK_BACK, 1]);
+    expect(back.times).toEqual([0, CUT_AT, 1]);
   });
 
   it('the flight is unhurried', () => {
-    // A slightly longer flight (~1.6s) so the reveal has time to
-    // feel like a dolly, not a snap. Chapters stay shorter.
-    expect(FLIGHT_MS).toBe(1600);
+    // A slightly longer flight (~1.8s) so the drone has time to
+    // fly in deep and reveal the room, not snap. Chapters stay shorter.
+    expect(FLIGHT_MS).toBe(1800);
     expect(CHAPTER_MS).toBeLessThan(FLIGHT_MS);
   });
 
-  it('the base photo follows the journey (set on leg completion)', () => {
-    // pool -> "Step inside." doorway: completing the chapter leg
-    // makes the base the living-room photo (the reveal is
-    // full-screen by then); completing the room leg lands on it.
+  it('the photo follows the journey (flips at the pass-through, set on leg completion)', () => {
+    // pool -> "Step inside." doorway: the photo flips to the
+    // living-room shot at the pass-through (the cut, mid-leg), and
+    // completing the chapter leg confirms it; completing the room
+    // leg lands on it.
     const atPool: FlightState = { current: 1, flight: null, outgoing: null, photo: 1 };
     const flying = flightReducer(atPool, { type: 'advance' });
     expect(flying.photo).toBe(1);
@@ -269,7 +299,7 @@ describe('doorway reveal', () => {
     expect(landed.photo).toBe(3);
   });
 
-  it('back and nav jumps move the base photo on landing', () => {
+  it('back and nav jumps move the photo on landing', () => {
     const atLiving: FlightState = { current: 3, flight: null, outgoing: null, photo: 3 };
     const back = flightReducer(atLiving, { type: 'back' });
     expect(back.photo).toBe(3);
@@ -284,13 +314,13 @@ describe('doorway reveal', () => {
   it('the living → suite flight has two photo-change legs, so its zoom must restart per leg', () => {
     // Living → suite passes through the hallway: both legs change
     // the photo (living-room → hallway → suite), and both are
-    // forward legs, so the reveal and the zoom restart on each leg.
-    // The photos are keyed by scene (see Flight.tsx), so each leg
-    // mounts a fresh photo element and the zoom/reveal restart
+    // forward legs, so the drone flies in deep and reveals on each
+    // leg. The photo is keyed by shot (see Flight.tsx), so each
+    // leg mounts a fresh photo element and the zoom restarts
     // cleanly at the leg boundary — the zoom can never stall at 1
     // and leave a leg with no motion ('nhảy loạn xạ' on a phone).
     // Pool → living is different: its second leg shows the same
-    // photo, so there is no reveal there, only a drift.
+    // photo, so there is no pass-through there, only a drift.
     const atLiving: FlightState = { current: 3, flight: null, outgoing: null, photo: 3 };
     const flying = flightReducer(atLiving, { type: 'advance' });
     expect(flying.flight?.shots).toEqual([4, 5]);
@@ -320,11 +350,22 @@ describe('doorway reveal', () => {
 
   it('no photo scale ever drops below 1 while visible', () => {
     // A photo scaled below 1 no longer covers the viewport and the
-    // dark stage shows at the edges — a flicker. (REVEAL_START is
-    // intentionally below 1: the reveal is a small doorway, not a
-    // covering photo — it only reaches 1, full-screen, at the end.)
-    for (const s of [ZOOM_CUT_DESKTOP, ZOOM_CUT_MOBILE, ZOOM_CUT_BACK, ZOOM_SAME_PHOTO]) {
+    // dark stage shows at the edges — a flicker. The drone flies
+    // in (up to the peak) and reveals (back to 1); it never goes
+    // below 1.
+    for (const s of [DRONE_PEAK_DESKTOP, DRONE_PEAK_MOBILE, DRONE_PEAK_BACK, ZOOM_SAME_PHOTO]) {
       expect(s).toBeGreaterThanOrEqual(1);
+    }
+    // And the keyframes themselves never dip below 1 anywhere.
+    for (const kf of [
+      droneScaleKeyframes('forward', false, false),
+      droneScaleKeyframes('forward', false, true),
+      droneScaleKeyframes('back', false, false),
+      droneScaleKeyframes('forward', true, false),
+    ]) {
+      for (let i = 0; i <= 100; i++) {
+        expect(keyframeValueAt(kf.values, kf.times, i / 100)).toBeGreaterThanOrEqual(1);
+      }
     }
   });
 });
