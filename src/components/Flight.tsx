@@ -1,5 +1,5 @@
-import { useEffect, useMemo } from 'react';
-import { motion, type Transition } from 'motion/react';
+import { useEffect } from 'react';
+import { motion, useAnimationControls, useMotionValue, type Transition } from 'motion/react';
 import { asset } from '../lib/assets';
 import {
   CUT_AT,
@@ -263,26 +263,56 @@ export default function Flight({ controller }: { controller: FlightController })
 
   // The single visible photo. Its source is driven by the state
   // machine's `photo` field (flipped by the cut timer at the
-  // midpoint of the leg). The zoom is memoised on the leg — not on
-  // `photo` — so the re-render that flips the source at the cut
-  // cannot restart the zoom: the scale animation runs through the
-  // cut untouched. A photo-change leg pushes in to the cut peak and
-  // settles; a same-photo leg only drifts a little further in (the
-  // source does not change) and settles to 1 when it lands.
+  // midpoint of the leg). The zoom is driven IMPERATIVELY by
+  // animation controls and restarted at the start of EVERY leg —
+  // keyed on the leg (`incoming`), never on `photo` — so the zoom
+  // runs continuously through the cut and restarts cleanly at a
+  // leg boundary.
+  //
+  // Why imperative: the zoom used to be declarative `animate` /
+  // `transition` props memoised on [flying, samePhoto, zoomCut].
+  // For a two-leg flight whose legs are both photo changes with
+  // the same peak (living → suite: hallway, then suite), those
+  // values were referentially identical across the leg boundary,
+  // so Motion did not restart the zoom — the room leg ran with
+  // the scale stalled at 1 and the source swap at its cut
+  // happened with no zoom masking, so the photo just jumped.
+  // (The pool → living flight was unaffected: its second leg is
+  // same-photo, so the keyframes changed and the zoom restarted.)
+  // Restarting the zoom explicitly per leg makes every leg's
+  // zoom deterministic, on desktop and on a phone alike.
   const photoSrc = asset(SCENES[photo].img);
-  const photoScale = useMemo<number | number[]>(() => {
-    if (!flying) return 1;
-    if (samePhoto) return [1, ZOOM_SAME_PHOTO];
-    return [1, zoomCut, 1];
-  }, [flying, samePhoto, zoomCut]);
-  const photoTransition = useMemo<Transition>(() => {
-    if (!flying) return { duration: 0.8, ease: 'easeOut' };
-    return {
-      duration: legMs / 1000,
-      times: samePhoto ? [0, 1] : [0, CUT_AT, 1],
-      ease: FLIGHT_EASE,
-    };
-  }, [flying, samePhoto, legMs]);
+  const scaleMV = useMotionValue(1);
+  const photoControls = useAnimationControls();
+  useEffect(() => {
+    if (!flying) {
+      // Landed: settle gently to scale 1.
+      photoControls.start({ scale: 1 }, { duration: 0.8, ease: 'easeOut' });
+      return;
+    }
+    const dur = legMs / 1000;
+    // Start from the CURRENT scale, not from 1: at a leg
+    // boundary the previous leg's zoom has settled to 1, but if
+    // the timers ever drift the scale may not be exactly 1 —
+    // starting from the live value keeps the motion continuous
+    // with no snap.
+    const from = scaleMV.get();
+    if (samePhoto) {
+      photoControls.start(
+        { scale: [from, ZOOM_SAME_PHOTO] },
+        { duration: dur, times: [0, 1], ease: FLIGHT_EASE },
+      );
+    } else {
+      photoControls.start(
+        { scale: [from, zoomCut, 1] },
+        { duration: dur, times: [0, CUT_AT, 1], ease: FLIGHT_EASE },
+      );
+    }
+    // The zoom restarts when the LEG changes (`incoming`) or the
+    // flight starts/lands (`flying`) — never at the cut, which
+    // only flips `photo` (the source). So the zoom runs through
+    // the cut untouched.
+  }, [flying, incoming, samePhoto, zoomCut, legMs, photoControls, scaleMV]);
 
   // Decode every room photo up front, so a click never waits on a
   // fresh image mount or decode. (The images are in the DOM — the
@@ -297,6 +327,22 @@ export default function Flight({ controller }: { controller: FlightController })
       }
     }
   }, []);
+
+  // Decode the incoming room's photo when a leg starts, so the
+  // source swap at the cut (half a leg later) never waits on a
+  // decode. The images are already decoded on mount; this is a
+  // cheap re-decode (the URL is cached) that covers a bitmap
+  // evicted under memory pressure on a phone — if the next image
+  // were not decoded when the source flips, the photo would
+  // paint blank for a frame and the view would jump.
+  useEffect(() => {
+    if (!flying) return;
+    const img = new Image();
+    img.src = asset(SCENES[incoming].img);
+    if (typeof img.decode === 'function') {
+      img.decode().catch(() => {});
+    }
+  }, [flying, incoming]);
 
   const hint =
     !flying && current !== SCENES.length - 1
@@ -314,13 +360,15 @@ export default function Flight({ controller }: { controller: FlightController })
       role="group"
       aria-label="SARAB — click, or press the Right arrow key, to step inside"
     >
-      {/* The single visible photo — one element, one <img>. */}
+      {/* The single visible photo — one element, one <img>. Its
+          scale is driven by `photoControls` (see above) and bound
+          to `scaleMV`, so the zoom is restarted explicitly per
+          leg and runs continuously through the source swap. */}
       <motion.div
         className="photo"
         initial={{ scale: 1 }}
-        animate={{ scale: photoScale }}
-        transition={photoTransition}
-        style={{ willChange: 'transform' }}
+        animate={photoControls}
+        style={{ scale: scaleMV, willChange: 'transform' }}
         aria-hidden="true"
       >
         <img className="photo-img" src={photoSrc} alt="" />
