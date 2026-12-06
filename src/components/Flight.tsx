@@ -1,7 +1,10 @@
+import { useEffect } from 'react';
 import { motion, type Transition } from 'motion/react';
 import { asset } from '../lib/assets';
 import {
   FLIGHT_EASE,
+  OPACITY_INCOMING,
+  OPACITY_OUTGOING,
   ZOOM_BACK_IN,
   ZOOM_BACK_OUT,
   ZOOM_SAME_PHOTO,
@@ -16,7 +19,7 @@ const SCRIM: Record<Scene['kind'], string> = {
   closing: 'scrim-closing',
 };
 
-type LayerMode = 'landed' | 'incoming' | 'outgoing';
+type LayerMode = 'landed' | 'incoming' | 'outgoing' | 'idle';
 
 interface LayerProps {
   scene: Scene;
@@ -31,13 +34,28 @@ interface LayerProps {
 
 /**
  * One room in the flight: photo + scrim + copy. A timed Motion
- * animation, never scroll-linked. The outgoing photo pushes in (or
- * pulls out on the way back) and only fades out late in its leg,
- * while the incoming photo settles in from a slight zoom and fades
- * in late — the overlap is a brief ~300ms hand-off, never a long
- * muddy 50/50 dissolve, and there is no blur filter, so the flight
- * stays crisp. A leg that follows a shot of the same photo
- * (chapter → its room) does not restart the zoom.
+ * animation, never scroll-linked.
+ *
+ * Flicker-free hand-off (the fix for the click flicker):
+ * - The incoming layer fades in FIRST (0.25–0.6 of the leg) while
+ *   the outgoing is still fully opaque underneath, and only then
+ *   does the outgoing fade out (0.6–0.9) behind the already-opaque
+ *   incoming. At every moment at least one layer is fully opaque,
+ *   so the combined coverage is always 1 and the dark stage can
+ *   never show through — no dimming pulse mid-flight. (The old
+ *   keyframes faded the incoming in 0.6–0.9 while the outgoing
+ *   faded out 0.55–0.8, so both were partly transparent at once
+ *   and the coverage dipped to ~0.8.)
+ * - Every room's layer stays mounted for the whole visit (idle
+ *   layers are opacity 0 + visibility hidden), so a click never
+ *   mounts a fresh <img> — all photos are fetched and decoded up
+ *   front. The photo scale is keyframed, not `initial`, because an
+ *   already-mounted layer does not re-apply `initial`; the jump to
+ *   the first keyframe is invisible because the layer is still at
+ *   opacity 0 when the flight starts.
+ * - No photo scale ever drops below 1 while visible (back flights
+ *   settle gently from 1.06 instead of shrinking to 0.9), and the
+ *   photo is oversized 2% in CSS, so the viewport is always covered.
  */
 function FlightLayer({
   scene,
@@ -52,50 +70,66 @@ function FlightLayer({
   const isChapter = scene.kind === 'chapter';
   const dur = legMs / 1000;
 
-  // The layer itself: holds, then hands off. Incoming fades in late
-  // (0.6–0.9 of the leg), outgoing fades out late (0.55–0.8).
+  // The layer itself: holds, then hands off. Incoming fades in
+  // early (0.25–0.6), outgoing fades out late (0.6–0.9) behind it.
+  // Idle layers are transparent and hidden, but mounted.
   const layerOpacity: number | number[] =
-    mode === 'landed' ? 1 : mode === 'incoming' ? [0, 0, 1] : [1, 1, 0];
+    mode === 'landed'
+      ? 1
+      : mode === 'incoming'
+        ? OPACITY_INCOMING.values
+        : mode === 'outgoing'
+          ? OPACITY_OUTGOING.values
+          : 0;
   const layerTransition: Transition =
     mode === 'landed'
       ? { duration: 0.9, ease: 'easeOut' }
-      : {
-          duration: dur,
-          times: mode === 'incoming' ? [0, 0.6, 0.9] : [0, 0.55, 0.8],
-          ease: mode === 'incoming' ? 'easeOut' : 'easeIn',
-        };
+      : mode === 'idle'
+        ? { duration: 0 }
+        : {
+            duration: dur,
+            times: mode === 'incoming' ? OPACITY_INCOMING.times : OPACITY_OUTGOING.times,
+            ease: mode === 'incoming' ? 'easeOut' : 'easeIn',
+          };
 
-  // The photo: forward pushes in, back pulls out.
-  const photoInitial =
-    mode === 'incoming' ? (samePhoto ? 1 : direction === 'forward' ? zoomIn : ZOOM_BACK_IN) : 1;
-  const photoScale =
+  // The photo: forward pushes in, back settles gently. Keyframed so
+  // the start scale is explicit (see the comment above); never below 1.
+  const photoScale: number | number[] =
     mode === 'outgoing'
-      ? direction === 'forward'
-        ? zoomOut
-        : ZOOM_BACK_OUT
+      ? [1, direction === 'forward' ? zoomOut : ZOOM_BACK_OUT]
       : mode === 'incoming'
         ? samePhoto
-          ? ZOOM_SAME_PHOTO
-          : 1
+          ? [1, ZOOM_SAME_PHOTO]
+          : [direction === 'forward' ? zoomIn : ZOOM_BACK_IN, 1]
         : 1;
   const photoTransition: Transition =
     mode === 'landed'
       ? { duration: 0.8, ease: 'easeOut' }
-      : { duration: dur, ease: FLIGHT_EASE };
+      : mode === 'idle'
+        ? { duration: 0 }
+        : { duration: dur, ease: FLIGHT_EASE };
 
   // Copy: the room's headline rises in late, once the room is
   // mostly there; a chapter line is the focus, so it comes in
-  // early. Outgoing copy gets out of the way fast.
+  // early. Outgoing copy gets out of the way fast. Idle copy stays
+  // hidden, so it is not already visible when the layer fades in.
   const copyInitial = { opacity: 0, y: isChapter ? 20 : 28 };
-  const copyAnimate = mode === 'outgoing' ? { opacity: 0, y: -16 } : { opacity: 1, y: 0 };
+  const copyAnimate =
+    mode === 'outgoing'
+      ? { opacity: 0, y: -16 }
+      : mode === 'idle'
+        ? { opacity: 0, y: isChapter ? 20 : 28 }
+        : { opacity: 1, y: 0 };
   const copyTransition: Transition =
     mode === 'outgoing'
       ? { duration: 0.3, ease: 'easeIn' }
-      : {
-          delay: mode === 'incoming' ? (isChapter ? 0.2 : 0.7) * dur : 0.25,
-          duration: 0.5,
-          ease: 'easeOut',
-        };
+      : mode === 'idle'
+        ? { duration: 0 }
+        : {
+            delay: mode === 'incoming' ? (isChapter ? 0.2 : 0.7) * dur : 0.25,
+            duration: 0.5,
+            ease: 'easeOut',
+          };
   const copyProps = {
     initial: copyInitial,
     animate: copyAnimate,
@@ -107,25 +141,31 @@ function FlightLayer({
   const markTransition: Transition =
     mode === 'outgoing'
       ? { duration: 0.3, ease: 'easeIn' }
-      : {
-          delay: mode === 'incoming' ? 0.7 * dur : 0.25,
-          duration: 0.5,
-          ease: 'easeOut',
-        };
+      : mode === 'idle'
+        ? { duration: 0 }
+        : {
+            delay: mode === 'incoming' ? 0.7 * dur : 0.25,
+            duration: 0.5,
+            ease: 'easeOut',
+          };
 
   return (
     <motion.div
       className={`flight-layer scene-${scene.kind}`}
       data-scene={scene.id}
+      data-mode={mode}
       initial={{ opacity: 0 }}
       animate={{ opacity: layerOpacity }}
       transition={layerTransition}
-      style={{ zIndex: mode === 'outgoing' ? 1 : 2 }}
+      style={{
+        zIndex: mode === 'outgoing' ? 1 : mode === 'idle' ? 0 : 2,
+        visibility: mode === 'idle' ? 'hidden' : 'visible',
+      }}
       aria-label={scene.kind === 'hero' ? 'SARAB' : scene.title}
     >
       <motion.div
         className="photo"
-        initial={{ scale: photoInitial }}
+        initial={{ scale: 1 }}
         animate={{ scale: photoScale }}
         transition={photoTransition}
         aria-hidden="true"
@@ -140,7 +180,7 @@ function FlightLayer({
             className="watermark"
             aria-hidden="true"
             initial={{ opacity: 0 }}
-            animate={{ opacity: mode === 'outgoing' ? 0 : 1 }}
+            animate={{ opacity: mode === 'idle' || mode === 'outgoing' ? 0 : 1 }}
             transition={markTransition}
           >
             SARAB
@@ -188,11 +228,19 @@ function FlightLayer({
           <motion.div
             className="reserve-panel"
             initial={{ y: '100%', opacity: 0 }}
-            animate={mode === 'outgoing' ? { y: '0%', opacity: 0 } : { y: '0%', opacity: 1 }}
+            animate={
+              mode === 'idle'
+                ? { y: '100%', opacity: 0 }
+                : mode === 'outgoing'
+                  ? { y: '0%', opacity: 0 }
+                  : { y: '0%', opacity: 1 }
+            }
             transition={
-              mode === 'incoming'
-                ? { delay: 0.8, duration: 0.6, ease: FLIGHT_EASE }
-                : { duration: 0.3, ease: 'easeOut' }
+              mode === 'idle'
+                ? { duration: 0 }
+                : mode === 'incoming'
+                  ? { delay: 0.8, duration: 0.6, ease: FLIGHT_EASE }
+                  : { duration: 0.3, ease: 'easeOut' }
             }
           >
             <p className="reserve-eyebrow">SARAB · PENTHOUSE 01</p>
@@ -220,19 +268,40 @@ function FlightLayer({
  * Motion animation driven by a state machine (see lib/flight.ts);
  * chapter lines are doorway beats inside the flight into a room,
  * and the reserve panel is the final stop.
+ *
+ * Every room stays mounted for the whole visit (idle layers are
+ * opacity 0 + visibility hidden), so a click never mounts a fresh
+ * <img> — all photos are fetched and decoded up front, and the
+ * flight cannot flicker on a first paint.
  */
 export default function Flight({ controller }: { controller: FlightController }) {
   const { current, incoming, outgoing, flying, direction, legMs, zoomIn, zoomOut } = controller;
 
-  const layers: { index: number; mode: LayerMode }[] = [];
-  if (flying) {
-    if (outgoing !== null) layers.push({ index: outgoing, mode: 'outgoing' });
-    layers.push({ index: incoming, mode: 'incoming' });
-  } else {
-    layers.push({ index: current, mode: 'landed' });
-  }
+  const layers = SCENES.map((_scene, index) => {
+    let mode: LayerMode = 'idle';
+    if (flying) {
+      if (index === incoming) mode = 'incoming';
+      else if (index === outgoing) mode = 'outgoing';
+    } else if (index === current) {
+      mode = 'landed';
+    }
+    return { index, mode };
+  });
   const samePhoto =
     flying && outgoing !== null && SCENES[incoming].img === SCENES[outgoing].img;
+
+  // Decode every room photo up front, so a click never waits on a
+  // fresh image mount or decode. (The images are already in the DOM;
+  // decode() just makes sure the bitmaps are ready.)
+  useEffect(() => {
+    const imgs = Array.from(document.querySelectorAll('#flight img'));
+    for (const img of imgs) {
+      const el = img as HTMLImageElement;
+      if (typeof el.decode === 'function') {
+        el.decode().catch(() => {});
+      }
+    }
+  }, []);
 
   const hint =
     !flying && current !== SCENES.length - 1
