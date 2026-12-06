@@ -12,6 +12,76 @@ import {
   reserveHref,
   sceneById,
 } from '../src/data/scenes';
+import {
+  copyOpacityKeyframes,
+  layerOpacityKeyframes,
+  panelKeyframes,
+  photoScaleKeyframes,
+  sceneProgress,
+  type Keyframes,
+} from '../src/lib/flight';
+
+/** Linear sample of a keyframe track at scroll progress p. */
+function sample(kf: Keyframes, p: number): number {
+  const { positions, values } = kf;
+  if (p <= positions[0]) return values[0];
+  for (let i = 1; i < positions.length; i++) {
+    if (p <= positions[i]) {
+      const t = (p - positions[i - 1]) / (positions[i] - positions[i - 1]);
+      return values[i - 1] + t * (values[i] - values[i - 1]);
+    }
+  }
+  return values[values.length - 1];
+}
+
+describe('flight', () => {
+  it('the first scene is visible at the top, the last at the bottom', () => {
+    expect(sample(layerOpacityKeyframes(0, 7), 0)).toBe(1);
+    expect(sample(layerOpacityKeyframes(6, 7), 1)).toBe(1);
+    expect(sample(layerOpacityKeyframes(0, 7), 1)).toBe(0);
+    expect(sample(layerOpacityKeyframes(6, 7), 0)).toBe(0);
+  });
+
+  it('scenes crossfade at each boundary — opacities sum to 1 there', () => {
+    for (let i = 0; i < 6; i++) {
+      const boundary = (i + 1) / 7;
+      const out = sample(layerOpacityKeyframes(i, 7), boundary);
+      const inn = sample(layerOpacityKeyframes(i + 1, 7), boundary);
+      expect(out).toBeCloseTo(0.5, 5);
+      expect(inn).toBeCloseTo(0.5, 5);
+      expect(out + inn).toBeCloseTo(1, 5);
+    }
+  });
+
+  it('each photo zooms from 1 to its zoom max across its segment', () => {
+    for (let i = 0; i < 7; i++) {
+      const kf = photoScaleKeyframes(i, 7, 1.25);
+      expect(sample(kf, kf.positions[0])).toBe(1);
+      expect(sample(kf, kf.positions[kf.positions.length - 1])).toBe(1.25);
+    }
+    const mobile = photoScaleKeyframes(2, 7, 1.12);
+    expect(sample(mobile, mobile.positions[mobile.positions.length - 1])).toBe(1.12);
+  });
+
+  it('hero copy is visible on entry, closing copy stays at the end', () => {
+    expect(sample(copyOpacityKeyframes(0, 7), 0)).toBe(1);
+    expect(sample(copyOpacityKeyframes(6, 7), 1)).toBe(1);
+    expect(sample(copyOpacityKeyframes(3, 7), 0)).toBe(0);
+    expect(sample(copyOpacityKeyframes(3, 7), 1)).toBe(0);
+  });
+
+  it('sceneProgress centres each scene in its segment', () => {
+    expect(sceneProgress(0, 7)).toBeCloseTo(0.5 / 7, 5);
+    expect(sceneProgress(3, 7)).toBeCloseTo(3.5 / 7, 5);
+    expect(sceneProgress(6, 7)).toBeCloseTo(6.5 / 7, 5);
+  });
+
+  it('the reserve panel only rises at the very end of the scroll', () => {
+    expect(sample(panelKeyframes().opacity, 0.5)).toBe(0);
+    expect(sample(panelKeyframes().opacity, 0.88)).toBe(0);
+    expect(sample(panelKeyframes().opacity, 1)).toBe(1);
+  });
+});
 
 const ASSETS = join(dirname(fileURLToPath(import.meta.url)), '..', 'public', 'assets');
 

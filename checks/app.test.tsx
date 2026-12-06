@@ -59,9 +59,12 @@ describe('SARAB app', () => {
     );
   });
 
-  it('renders all 7 scenes in order', () => {
+  it('renders all 7 scenes in order inside the pinned flight', () => {
     const { container } = render(<App />);
-    const ids = [...container.querySelectorAll('main section')].map((s) => s.id);
+    expect(container.querySelector('#flight')).toBeTruthy();
+    const ids = [...container.querySelectorAll('main [data-scene]')].map((s) =>
+      s.getAttribute('data-scene'),
+    );
     expect(ids).toEqual([
       'tower',
       'pool',
