@@ -127,13 +127,23 @@ a {
 /* Full-bleed photograph. Oversized 2% so the photo always covers
    the viewport with margin, even at scale exactly 1 — the flight
    zoom crops inward from there, and no scale ever drops below 1.
-   (No will-change here: only the landed / incoming / outgoing
-   photos are promoted to their own GPU layer, inline in Flight.tsx,
-   so a phone carries at most two large textures during a flight.) */
+   (No will-change here: only the visible photos are promoted to
+   their own GPU layer, inline in Flight.tsx, so a phone carries at
+   most two large textures during a flight.) */
 .photo {
   position: absolute;
   inset: -2%;
   z-index: 0;
+}
+
+/* The doorway reveal: the next room, growing from a small centred
+   doorway to full-screen over the base photo. z-index 2 — above
+   the base (0) and the outgoing overlay (1, so the growing room
+   covers the old text), below the incoming overlay (3, so the new
+   text stays legible over the new room). Fully opaque at all
+   times: no opacity animation, so the two photos can never blend. */
+.photo-reveal {
+  z-index: 2;
 }
 
 .photo-img {
