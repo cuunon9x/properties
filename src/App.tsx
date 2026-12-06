@@ -1,28 +1,26 @@
 import Nav from './components/Nav';
 import Flight from './components/Flight';
+import { useFlight } from './lib/flight';
 
 /**
  * SARAB — a single ultra-luxury seaside penthouse, told as one
  * continuous camera flight into the property: tower → pool → living
  * room → master suite → reserve. A recreation of the Samana Studio
- * reel concept (facebook.com/reel/1163828072917694). The flight is a
- * pinned scroll-driven stage: each room crossfades out of the previous
- * one as its photo zooms in, so the camera flies forward through the
- * apartment instead of the page scrolling past stacked banners.
- * No booking backend: the reserve button is a mailto, and the price
- * is 'Price on request' exactly as the reel shows it.
+ * reel concept (facebook.com/reel/1163828072917694). The site is
+ * LOCKED (no scrolling): the user clicks — or presses a key — and
+ * the camera flies into the next room, with the chapter lines as
+ * doorway beats between rooms. No booking backend: the reserve
+ * button is a mailto, and the price is 'Price on request' exactly
+ * as the reel shows it.
  */
 export default function App() {
+  const flight = useFlight();
   return (
     <div className="app">
-      <Nav />
+      <Nav onNavigate={flight.goToScene} />
       <main>
-        <Flight />
+        <Flight controller={flight} />
       </main>
-      <footer className="foot">
-        <p>SARAB — A residence above the Gulf · Penthouse 01</p>
-        <p>Price on request · Released by invitation</p>
-      </footer>
     </div>
   );
 }
