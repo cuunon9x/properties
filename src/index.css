@@ -129,6 +129,19 @@ a {
   object-fit: cover;
 }
 
+/* Hidden preload strip: one <img> per unique room photo, fetched
+   and decoded up front, so the single visible photo's source swap
+   at the cut is instant. Zero-size and hidden — never visible, and
+   it takes no pointer events. */
+.photo-preload {
+  position: absolute;
+  width: 0;
+  height: 0;
+  overflow: hidden;
+  visibility: hidden;
+  pointer-events: none;
+}
+
 /* Legibility scrims over the photography. */
 .scrim {
   position: absolute;
