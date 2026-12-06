@@ -50,8 +50,17 @@ body {
 }
 
 .app {
-  height: 100svh;
+  height: 100svh; /* Stable small-viewport height: a tap can never resize it. */
   overflow: hidden;
+}
+
+/* Fallback for browsers without svh: the large-viewport height.
+   Kept in an @supports block so the minifier cannot strip it as
+   a duplicate declaration. */
+@supports not (height: 100svh) {
+  .app {
+    height: 100vh;
+  }
 }
 
 main {
@@ -84,7 +93,11 @@ a {
   background: #0e0b09;
   /* No tap highlight, no text selection, no long-press callout on
      phones — a tap must only start the flight, never flash. */
-  touch-action: manipulation;
+  /* Fully inert: `none` (not `manipulation`) — no panning and no
+     pinch-zoom. `manipulation` still allows pinch-zoom, and a
+     pinch (or a tap misread as one) would scale the whole view —
+     the 'nhảy loạn xạ' the user saw. A tap still fires click. */
+  touch-action: none;
   user-select: none;
   -webkit-user-select: none;
   -webkit-touch-callout: none;
