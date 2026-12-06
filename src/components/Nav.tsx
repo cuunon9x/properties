@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { NAV_LINKS, reserveHref } from '../data/scenes';
+import { scrollToScene } from '../lib/flight';
 
 /**
  * Slim fixed top navigation, as in the reel: SARAB wordmark left,
@@ -7,6 +8,9 @@ import { NAV_LINKS, reserveHref } from '../data/scenes';
  * pill button and a menu icon right. On a phone the centre links
  * hide and the menu icon opens a full-screen overlay menu.
  * The bar gains a dark translucent background once the page scrolls.
+ * Links scroll to their scene's offset inside the pinned flight
+ * (there are no stacked sections to anchor to), so they call
+ * scrollToScene instead of relying on the href jump.
  */
 export default function Nav() {
   const [scrolled, setScrolled] = useState(false);
@@ -19,21 +23,32 @@ export default function Nav() {
     return () => window.removeEventListener('scroll', onScroll);
   }, []);
 
+  const go = (target: string) => (e: React.MouseEvent) => {
+    e.preventDefault();
+    setMenuOpen(false);
+    scrollToScene(target);
+  };
+
   return (
     <>
       <header className={`nav${scrolled ? ' scrolled' : ''}`}>
-        <a className="nav-wordmark" href="#tower" aria-label="SARAB — back to the top">
+        <a
+          className="nav-wordmark"
+          href="#tower"
+          aria-label="SARAB — back to the top"
+          onClick={go('tower')}
+        >
           SARAB
         </a>
         <nav className="nav-links" aria-label="Sections">
           {NAV_LINKS.map((l) => (
-            <a key={l.target} href={`#${l.target}`}>
+            <a key={l.target} href={`#${l.target}`} onClick={go(l.target)}>
               {l.label}
             </a>
           ))}
         </nav>
         <div className="nav-right">
-          <a className="nav-reserve" href="#reserve">
+          <a className="nav-reserve" href="#reserve" onClick={go('reserve')}>
             RESERVE A VIEWING
           </a>
           <button
@@ -64,7 +79,7 @@ export default function Nav() {
               <a
                 key={l.target}
                 href={`#${l.target}`}
-                onClick={() => setMenuOpen(false)}
+                onClick={go(l.target)}
               >
                 {l.label}
               </a>
