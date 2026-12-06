@@ -9,11 +9,13 @@
 // clicks, so rapid clicking cannot queue up broken states.
 //
 // Smoothness: the flight is a TIMED Motion animation (never
-// scroll-linked). The outgoing photo pushes in and only fades out
-// late in its leg, while the incoming photo settles in from a
-// slight zoom and fades in late — the overlap is a brief ~300ms
-// hand-off, never a long muddy 50/50 dissolve, and there is no
-// blur filter anywhere, so the flight stays crisp.
+// scroll-linked). The hand-off never dips (see OPACITY_INCOMING /
+// OPACITY_OUTGOING below): the incoming is fully opaque before the
+// outgoing starts to leave, so at every moment at least one layer
+// is fully opaque and the dark stage can never show through —
+// otherwise the whole viewport visibly dims mid-flight and the
+// click reads as a flicker. There is no blur filter anywhere, so
+// the flight stays crisp.
 
 import { useCallback, useEffect, useReducer, useState } from 'react';
 import { SCENES, sceneById } from '../data/scenes';
@@ -32,13 +34,66 @@ export const ZOOM_IN_MOBILE = 1.08;
 /** Outgoing photo end scale, forward flight. */
 export const ZOOM_OUT_DESKTOP = 1.14;
 export const ZOOM_OUT_MOBILE = 1.1;
-/** Back flight: the camera pulls out instead of pushing in. */
-export const ZOOM_BACK_IN = 0.9;
-export const ZOOM_BACK_OUT = 0.92;
+/** Back flight: the camera settles gently instead of pushing in.
+    Both scales stay at or above 1 — a photo that shrinks below 1
+    no longer covers the viewport and the dark stage shows at the
+    edges, which reads as a flicker. (The old 0.9 / 0.92 did exactly
+    that.) */
+export const ZOOM_BACK_IN = 1.06;
+export const ZOOM_BACK_OUT = 1.06;
 /** Same-photo leg (chapter → its room): the photo is already
     there, so it only drifts a little further in instead of
     restarting the zoom. */
 export const ZOOM_SAME_PHOTO = 1.06;
+
+/**
+ * Layer opacity keyframes for one leg of the flight (fractions of
+ * the leg). The hand-off must never dip: the incoming is fully
+ * opaque BEFORE the outgoing starts to leave, so at every moment
+ * at least one layer is fully opaque and the stage background can
+ * never show through.
+ *
+ * The old keyframes were the flicker: the incoming held at 0 until
+ * 0.6 and faded in 0.6–0.9 while the outgoing faded out 0.55–0.8,
+ * so both layers were partly transparent at once and the combined
+ * coverage dipped to ~0.8 — the whole viewport visibly dimmed for
+ * ~280ms mid-flight, then brightened again.
+ */
+export const OPACITY_INCOMING: { values: number[]; times: number[] } = {
+  values: [0, 0, 1],
+  times: [0, 0.25, 0.6],
+};
+export const OPACITY_OUTGOING: { values: number[]; times: number[] } = {
+  values: [1, 1, 0],
+  times: [0, 0.6, 0.9],
+};
+
+/** Linear interpolation of a keyframed value at leg progress `t`
+    (0–1). The easing only reshapes the curve, not the endpoints,
+    so this is enough to prove the hand-off never dips. */
+export function keyframeValueAt(values: number[], times: number[], t: number): number {
+  if (t <= times[0]) return values[0];
+  for (let i = 0; i < times.length - 1; i++) {
+    if (t <= times[i + 1]) {
+      const span = times[i + 1] - times[i];
+      const p = span === 0 ? 0 : (t - times[i]) / span;
+      return values[i] + (values[i + 1] - values[i]) * p;
+    }
+  }
+  return values[values.length - 1];
+}
+
+/**
+ * Combined image coverage of the hand-off at leg progress `t`:
+ * the incoming layer (on top) plus whatever of the outgoing shows
+ * through it. 1 means the stage is fully covered by a photo; below
+ * 1 the dark stage background shows through and the flight flickers.
+ */
+export function flightCoverageAt(t: number): number {
+  const incoming = keyframeValueAt(OPACITY_INCOMING.values, OPACITY_INCOMING.times, t);
+  const outgoing = keyframeValueAt(OPACITY_OUTGOING.values, OPACITY_OUTGOING.times, t);
+  return incoming + (1 - incoming) * outgoing;
+}
 
 /** Scene indexes the user can land on, in journey order:
     tower, pool, living room, master suite, reserve panel. */
