@@ -68,6 +68,9 @@ a {
   overflow: hidden;
   cursor: pointer;
   outline: none;
+  /* Dark stage: if any gap ever opened mid-flight it reads as a
+     dark fade, never a white flash. */
+  background: #0e0b09;
 }
 
 .flight:focus-visible {
@@ -91,11 +94,12 @@ a {
   pointer-events: auto;
 }
 
-/* Full-bleed photograph. The flight zoom (Motion scale on the
-   wrapper) crops inward, so no overscan is needed. */
+/* Full-bleed photograph. Oversized 2% so the photo always covers
+   the viewport with margin, even at scale exactly 1 — the flight
+   zoom crops inward from there, and no scale ever drops below 1. */
 .photo {
   position: absolute;
-  inset: 0;
+  inset: -2%;
   z-index: 0;
   will-change: transform;
 }
