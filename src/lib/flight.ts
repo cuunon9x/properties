@@ -9,15 +9,17 @@
 // clicks, so rapid clicking cannot queue up broken states.
 //
 // Smoothness: the flight is a TIMED Motion animation (never
-// scroll-linked). The hand-off is a ZOOM-CUT (see OPACITY_INCOMING /
-// OPACITY_OUTGOING below): a single photo flies — the outgoing
-// pushes in, the image swaps instantly at peak zoom, the incoming
-// settles. There is no moment where two photos overlap with partial
-// opacity, so a mobile GPU never has to composite two large
-// alpha-blended textures. The earlier no-dip crossfade was
-// flicker-free on desktop but still flickered on the user's phone,
-// so the crossfade is gone for photo changes. There is no blur
-// filter anywhere, so the flight stays crisp.
+// scroll-linked). The hand-off is a ZOOM-CUT with a DISCRETE swap:
+// a single photo element flies — it pushes in, and at the midpoint
+// its image source flips to the next room (a state change, not an
+// opacity fade), then it settles. There is only ever ONE photo
+// element, so two photos can never overlap — the midpoint
+// double-exposure is impossible by construction. The earlier ~14ms
+// opacity swap still interpolated for ~14ms and screenshots caught
+// the overlap, so the opacity swap is gone entirely for the photo.
+// (The OPACITY_* keyframes below now drive only the overlay —
+// scrim + copy — which is a tint and text, not a photo.) There is
+// no blur filter anywhere, so the flight stays crisp.
 
 import { useCallback, useEffect, useReducer, useState } from 'react';
 import { SCENES, sceneById } from '../data/scenes';
@@ -31,15 +33,16 @@ export const CHAPTER_MS = 1000;
 export const FLIGHT_EASE: [number, number, number, number] = [0.19, 1, 0.22, 1];
 
 /**
- * Zoom-cut hand-off (the photo changes): a SINGLE photo flies. The
- * outgoing pushes in to the cut peak over the first half of the leg,
- * fully opaque; at the midpoint the image swaps instantly to the
- * incoming room (already at the same peak scale); the incoming
- * settles over the second half. There is no moment where two photos
- * overlap with partial opacity, so a mobile GPU never has to
- * composite two large alpha-blended textures — the crossfade itself
- * was the flicker risk on a phone. The swap window is 1% of the leg
- * (~14ms, under one frame) — a cut, not a dimming pulse.
+ * Overlay hand-off for a photo change (the OVERLAY only — scrim +
+ * copy — not the photo). The overlay hard-cuts at the midpoint, in
+ * step with the photo's discrete source swap: the outgoing overlay
+ * is fully visible for the first half and gone at the cut; the
+ * incoming overlay is hidden for the first half and appears at the
+ * cut. The cut window is 1% of the leg (~14ms) — a cut, not a
+ * dimming pulse. The PHOTO itself never uses opacity: there is a
+ * single photo element whose source flips discretely at the cut
+ * (see the `cut` action and `photo` in the state below), so two
+ * photos can never overlap.
  */
 /** The swap happens at the midpoint of the leg. */
 export const CUT_AT = 0.5;
@@ -68,12 +71,12 @@ export const ZOOM_CUT_BACK = 1.06;
 export const ZOOM_SAME_PHOTO = 1.06;
 
 /**
- * Same-photo hand-off (a chapter leg into its room): the photo is
- * identical in both layers, so a crossfade of identical pixels is
- * invisible — only the scrim and the copy dissolve. Keep the no-dip
- * crossfade here (incoming fully opaque before the outgoing leaves),
- * because an instant swap would make the scrim and the chapter line
- * jump.
+ * Same-photo overlay hand-off (a chapter leg into its room): the
+ * photo is identical, so only the overlay (scrim + copy) dissolves.
+ * Keep the no-dip crossfade here (incoming fully opaque before the
+ * outgoing leaves), because an instant swap would make the scrim
+ * and the chapter line jump. The photo itself is a single element
+ * showing the same image, so there is nothing to swap.
  */
 export const OPACITY_INCOMING_SAME: { values: number[]; times: number[] } = {
   values: [0, 0, 1],
@@ -85,8 +88,7 @@ export const OPACITY_OUTGOING_SAME: { values: number[]; times: number[] } = {
 };
 
 /** Linear interpolation of a keyframed value at leg progress `t`
-    (0–1). The easing only reshapes the curve, not the endpoints,
-    so this is enough to prove the hand-off never dips. */
+    (0–1). The easing only reshapes the curve, not the endpoints. */
 export function keyframeValueAt(values: number[], times: number[], t: number): number {
   if (t <= times[0]) return values[0];
   for (let i = 0; i < times.length - 1; i++) {
@@ -100,11 +102,13 @@ export function keyframeValueAt(values: number[], times: number[], t: number): n
 }
 
 /**
- * Combined image coverage for a pair of opacity keyframe sets at
+ * Combined overlay coverage for a pair of opacity keyframe sets at
  * leg progress `t`: the incoming layer (on top) plus whatever of
- * the outgoing shows through it. 1 means the stage is fully covered
- * by a photo; below 1 the dark stage background shows through and
- * the flight flickers.
+ * the outgoing shows through it. 1 means the overlay is fully
+ * present; below 1 the stage shows through and the flight dims.
+ * (This is about the overlay — scrim + copy — only. The photo is
+ * a single element and is always fully opaque, so its coverage is
+ * 1 by construction.)
  */
 export function coverageAt(
   incoming: { values: number[]; times: number[] },
@@ -114,17 +118,6 @@ export function coverageAt(
   const inc = keyframeValueAt(incoming.values, incoming.times, t);
   const out = keyframeValueAt(outgoing.values, outgoing.times, t);
   return inc + (1 - inc) * out;
-}
-
-/** Coverage of the zoom-cut hand-off at leg progress `t`. It is 1
-    everywhere except the ~14ms cut window at the midpoint. */
-export function flightCoverageAt(t: number): number {
-  return coverageAt(OPACITY_INCOMING, OPACITY_OUTGOING, t);
-}
-
-/** Coverage of the same-photo hand-off at leg progress `t`. */
-export function flightCoverageSameAt(t: number): number {
-  return coverageAt(OPACITY_INCOMING_SAME, OPACITY_OUTGOING_SAME, t);
 }
 
 /** Scene indexes the user can land on, in journey order:
@@ -187,12 +180,17 @@ export interface FlightState {
   flight: FlightPlan | null;
   /** The shot fading out during a flight, or null. */
   outgoing: number | null;
+  /** The scene whose photo the single photo element shows. The cut
+      flips it mid-leg; there is only ever one photo, so two photos
+      can never both be visible. */
+  photo: number;
 }
 
 export const initialFlightState: FlightState = {
   current: 0,
   flight: null,
   outgoing: null,
+  photo: 0,
 };
 
 export type FlightAction =
@@ -200,6 +198,11 @@ export type FlightAction =
   | { type: 'back' }
   | { type: 'goTo'; target: number }
   | { type: 'completeLeg' }
+  /** The cut: halfway through a leg, the single photo's source
+      flips to the incoming shot — a discrete state change, not an
+      opacity fade. `legIndex` guards against a stale timer firing
+      after the leg already finished. */
+  | { type: 'cut'; legIndex: number }
   | { type: 'jump'; target: number };
 
 /**
@@ -216,7 +219,7 @@ export function flightReducer(state: FlightState, action: FlightAction): FlightS
       const chapter = chapterBefore(next);
       const shots = chapter !== null ? [chapter, next] : [next];
       return {
-        current: state.current,
+        ...state,
         flight: { shots, legIndex: 0, direction: 'forward', destination: next },
         outgoing: state.current,
       };
@@ -226,7 +229,7 @@ export function flightReducer(state: FlightState, action: FlightAction): FlightS
       const prev = prevStop(state.current);
       if (prev === null) return state;
       return {
-        current: state.current,
+        ...state,
         flight: { shots: [prev], legIndex: 0, direction: 'back', destination: prev },
         outgoing: state.current,
       };
@@ -236,7 +239,7 @@ export function flightReducer(state: FlightState, action: FlightAction): FlightS
       const target = action.target;
       if (!isStop(target) || target === state.current) return state;
       return {
-        current: state.current,
+        ...state,
         flight: {
           shots: [target],
           legIndex: 0,
@@ -256,11 +259,20 @@ export function flightReducer(state: FlightState, action: FlightAction): FlightS
           outgoing: flight.shots[flight.legIndex],
         };
       }
-      return { current: flight.destination, flight: null, outgoing: null };
+      // Landed: the photo is already the destination (the cut
+      // flipped it mid-leg), so it is preserved by the spread.
+      return { ...state, current: flight.destination, flight: null, outgoing: null };
+    }
+    case 'cut': {
+      const flight = state.flight;
+      // A stale cut (the leg already finished) must not move the
+      // photo — the legIndex pins this cut to its own leg.
+      if (!flight || flight.legIndex !== action.legIndex) return state;
+      return { ...state, photo: flight.shots[flight.legIndex] };
     }
     case 'jump': {
       if (!isStop(action.target)) return state;
-      return { current: action.target, flight: null, outgoing: null };
+      return { current: action.target, flight: null, outgoing: null, photo: action.target };
     }
   }
 }
@@ -279,6 +291,9 @@ export interface FlightController {
   /** The push-in peak for the flight in progress: a strong push
       forward, a gentle one back. The zoom-cut masks the swap. */
   zoomCut: number;
+  /** The scene whose photo the single photo element shows. It
+      flips to the incoming shot at the cut, mid-leg. */
+  photo: number;
   /** Fly into the next room (ignored while flying / at the end). */
   advance: () => void;
   /** Fly back to the previous room (ignored while flying / at the tower). */
@@ -349,6 +364,22 @@ export function useFlight(): FlightController {
     return () => window.clearTimeout(t);
   }, [state.flight, legMs]);
 
+  // The cut: halfway through the leg, the single photo's source
+  // flips to the incoming room. It is a discrete state change (the
+  // `cut` action), not an opacity fade, so there is no frame where
+  // two photos are both visible. The timer is the clock, same as
+  // the leg timer above. The legIndex pins the timer to its leg, so
+  // a stale timer cannot move the photo after the leg finished.
+  useEffect(() => {
+    if (!state.flight) return;
+    const legIndex = state.flight.legIndex;
+    const t = window.setTimeout(
+      () => dispatch({ type: 'cut', legIndex }),
+      legMs * CUT_AT,
+    );
+    return () => window.clearTimeout(t);
+  }, [state.flight, legMs]);
+
   const advance = useCallback(() => {
     if (reduced) {
       const next = nextStop(state.current);
@@ -415,6 +446,7 @@ export function useFlight(): FlightController {
     direction,
     legMs,
     zoomCut,
+    photo: state.photo,
     advance,
     back,
     goToScene,
