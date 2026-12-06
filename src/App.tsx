@@ -9,7 +9,7 @@ import { useFlight } from './lib/flight';
  * reel concept (facebook.com/reel/1163828072917694). The site is
  * LOCKED (no scrolling): the user clicks — or presses a key — and
  * the camera flies into the next room, with the chapter lines as
- * doorway beats between rooms. No booking backend: the reserve
+ * pass-through beats between rooms. No booking backend: the reserve
  * button is a mailto, and the price is 'Price on request' exactly
  * as the reel shows it.
  */

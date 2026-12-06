@@ -136,16 +136,6 @@ a {
   z-index: 0;
 }
 
-/* The doorway reveal: the next room, growing from a small centred
-   doorway to full-screen over the base photo. z-index 2 — above
-   the base (0) and the outgoing overlay (1, so the growing room
-   covers the old text), below the incoming overlay (3, so the new
-   text stays legible over the new room). Fully opaque at all
-   times: no opacity animation, so the two photos can never blend. */
-.photo-reveal {
-  z-index: 2;
-}
-
 .photo-img {
   width: 100%;
   height: 100%;
