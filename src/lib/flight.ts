@@ -2,96 +2,108 @@
 //
 // The SARAB site is a LOCKED page (no scroll): one fixed viewport.
 // The user clicks (or presses a key) and the camera flies INTO the
-// next room over ~1.6s. The journey is a sequence of stops; the
-// chapter lines ('Step inside.', 'Further in.') are doorway beats
-// inside the flight into a room, not stops of their own. Nav links
-// jump directly to a stop. A flight in progress ignores extra
+// next room like a DRONE. The journey is a sequence of stops; the
+// chapter lines ('Step inside.', 'Further in.') are pass-through
+// beats inside the flight into a room, not stops of their own. Nav
+// links jump directly to a stop. A flight in progress ignores extra
 // clicks, so rapid clicking cannot queue up broken states.
 //
 // Smoothness: the flight is a TIMED Motion animation (never
-// scroll-linked). The hand-off is a DOORWAY REVEAL — no opacity
-// crossfade between photos, and no hard cut:
-//   - The NEXT room's photo starts SMALL and CENTRED (a distant
-//     doorway) and scales up smoothly to fill the screen.
-//   - The CURRENT photo zooms in behind it (scale 1 → ~1.25), so
-//     the whole frame is in continuous motion — no stop-start.
-//   - BOTH photos are fully opaque at all times (opacity 1, never
-//     semi-transparent). The GPU simply draws the opaque next
-//     photo growing over the current one, so there is no alpha
-//     blending and no muddy double-exposure — the flicker and the
-//     double-exposure are impossible by construction.
-//   - At the end of the leg the next photo is full-screen and the
-//     current photo is fully covered; the next photo then becomes
-//     the current photo for the following leg.
-//   - A gentle ease-in-out (not the strong ease-out, which can
-//     feel jumpy) and a slightly longer flight (~1.6s) keep the
-//     reveal unhurried, like a camera dollying forward through a
-//     doorway into the next room.
+// scroll-linked). The hand-off is a DRONE fly-in, pass through,
+// reveal — no opacity crossfade between photos, and no hard cut
+// that reads as a jump:
+//   - FLY IN (first half): the current photo zooms in DEEP
+//     (scale 1 → ~2.2), as if the drone is flying toward and into
+//     the building. A shallow zoom (1.25) reads as a slideshow;
+//     a deep zoom reads as a drone.
+//   - PASS THROUGH (at the peak, the midpoint): the photo swaps
+//     to the next room. At deep zoom the image is abstract detail
+//     (a blur of glass/concrete/wood), so the content change is
+//     masked — the swap reads as passing through the glass/wall,
+//     not as a cut. The swap is a single-photo-element src flip
+//     at the peak (never an opacity crossfade, which flickered,
+//     and never a long overlap), so a double-exposure is
+//     impossible by construction.
+//   - REVEAL (second half): the next room's photo starts at the
+//     same deep zoom and zooms OUT to scale 1, revealing the full
+//     room — as if the drone has entered and the camera settles
+//     to show the whole living room / suite.
+//   - The zoom runs continuously through the whole flight and
+//     across leg boundaries: the photo element is keyed by the
+//     leg's shot, so it remounts (fresh, scale 1) at every leg
+//     boundary, and the scale keyframes are memoised on the leg —
+//     never on the photo — so the re-render that flips the source
+//     at the peak cannot restart the zoom.
+//   - Back flights are the reverse: a shallower pass-through
+//     (the drone ducks back through the doorway it entered) and
+//     a gentle settle on the previous room.
 // The overlay (scrim + copy) still dissolves — it is a tint and
 // text, not a photo — with a no-dip crossfade, so the text never
 // dims the frame. There is no blur filter anywhere, so the flight
 // stays crisp.
 
-import { useCallback, useEffect, useReducer, useState } from 'react';
+import { useCallback, useEffect, useMemo, useReducer, useState } from 'react';
 import { SCENES, sceneById } from '../data/scenes';
 
-/** One timed camera flight into a room (the -VERSE reference). */
-export const FLIGHT_MS = 1600;
-/** A chapter beat is shorter — it is a doorway, not a room. */
+/** One timed drone flight into a room. Slightly longer than the
+    old 1600ms, for a cinematic drone feel. */
+export const FLIGHT_MS = 1800;
+/** A chapter beat is shorter — it is a pass-through, not a room. */
 export const CHAPTER_MS = 1000;
 
 /** The -VERSE flight ease: fast out, long soft settle. Kept for
-    the reserve panel and copy; the PHOTO uses REVEAL_EASE. */
+    the reserve panel and copy; the PHOTO uses the drone eases. */
 export const FLIGHT_EASE: [number, number, number, number] = [0.19, 1, 0.22, 1];
 
 /**
- * The doorway reveal ease: a gentle, symmetric ease-in-out, so the
- * camera accelerates into the doorway and decelerates as the next
- * room fills the screen — an unhurried dolly, not a jumpy push.
+ * The drone fly-in ease: an accelerating ease-in, so the camera
+ * picks up speed as it approaches the building — a drone
+ * accelerating toward its target, not a slideshow zoom.
  */
-export const REVEAL_EASE: [number, number, number, number] = [0.65, 0, 0.35, 1];
-
-/** The reveal photo's starting scale: small and centred, like a
-    distant doorway. It grows to 1 (full-screen) over the leg. */
-export const REVEAL_START = 0.3;
-
-/** The reveal photo's scale keyframes: a small centred doorway
-    growing to full-screen. The end scale is 1, so by the end of
-    the leg the reveal covers the current photo completely. */
-export const REVEAL_SCALE: { values: number[]; times: number[] } = {
-  values: [REVEAL_START, 1],
-  times: [0, 1],
-};
+export const DRONE_IN_EASE: [number, number, number, number] = [0.42, 0, 1, 1];
 
 /**
- * Overlay hand-off (the OVERLAY only — scrim + copy — not the
- * photo). A no-dip crossfade: the incoming overlay is fully
- * opaque before the outgoing leaves, so the frame never dims.
- * The PHOTO never uses opacity: the next photo grows over the
- * current one at full opacity (see the doorway reveal above), so
- * two photos can never blend into a double-exposure.
+ * The drone reveal ease: a decelerating ease-out (the -VERSE
+ * ease), so the drone slows as it arrives and the room is
+ * revealed gently.
  */
-export const OPACITY_INCOMING: { values: number[]; times: number[] } = {
-  values: [0, 0, 1],
-  times: [0, 0.25, 0.6],
-};
-export const OPACITY_OUTGOING: { values: number[]; times: number[] } = {
-  values: [1, 1, 0],
-  times: [0, 0.6, 0.9],
-};
+export const DRONE_OUT_EASE: [number, number, number, number] = [0.19, 1, 0.22, 1];
 
-/** Zoom peak for the current photo as the next room grows over it
-    (the push-in that keeps the whole frame in motion). */
-export const ZOOM_CUT_DESKTOP = 1.25;
-export const ZOOM_CUT_MOBILE = 1.2;
-/** Back-flight peak: gentle, the same as the old back zoom. Both
-    scales stay at or above 1 — a photo that shrinks below 1 no
-    longer covers the viewport and the dark stage shows at the edges,
-    which reads as a flicker. */
-export const ZOOM_CUT_BACK = 1.06;
+/**
+ * The same-photo drift ease: a gentle symmetric ease-in-out for
+ * a leg that shows the same photo (chapter → its room), where
+ * the photo only drifts a little further in.
+ */
+export const DRONE_DRIFT_EASE: [number, number, number, number] = [0.65, 0, 0.35, 1];
+
+/**
+ * The drone's deep-zoom peak: how far the camera flies into the
+ * building before passing through. A shallow zoom (1.25) reads
+ * as a slideshow; ~2.2 reads as a drone. At the peak the image
+ * is abstract detail, which masks the swap — and the softness
+ * there is a help, not a flaw.
+ */
+export const DRONE_PEAK_DESKTOP = 2.2;
+/** Slightly shallower on a phone, so the peak stays recognisable
+    detail rather than an unrecognisable smear. */
+export const DRONE_PEAK_MOBILE = 2.0;
+/** Back flights are a shallower pass-through: the drone ducks
+    back through the doorway it entered, rather than plunging
+    deep again. */
+export const DRONE_PEAK_BACK = 1.6;
+
+/**
+ * The pass-through point: the fraction of the leg at which the
+ * photo is at its deep-zoom peak and swaps to the next room.
+ * The scale keyframes put their peak here too, so the swap and
+ * the peak coincide — the content change happens exactly when
+ * the image is most abstract.
+ */
+export const CUT_AT = 0.5;
+
 /** Same-photo leg (chapter → its room): the photo is already
     there, so it only drifts a little further in instead of
-    restarting the zoom. */
+    flying in deep. */
 export const ZOOM_SAME_PHOTO = 1.06;
 
 /** Linear interpolation of a keyframed value at leg progress `t`
@@ -109,12 +121,29 @@ export function keyframeValueAt(values: number[], times: number[], t: number): n
 }
 
 /**
+ * Overlay hand-off (the OVERLAY only — scrim + copy — not the
+ * photo). A no-dip crossfade: the incoming overlay is fully
+ * opaque before the outgoing leaves, so the frame never dims.
+ * The PHOTO never uses opacity: it is a single element whose
+ * source flips at the deep-zoom peak, so two photos can never
+ * blend into a double-exposure.
+ */
+export const OPACITY_INCOMING: { values: number[]; times: number[] } = {
+  values: [0, 0, 1],
+  times: [0, 0.25, 0.6],
+};
+export const OPACITY_OUTGOING: { values: number[]; times: number[] } = {
+  values: [1, 1, 0],
+  times: [0, 0.6, 0.9],
+};
+
+/**
  * Combined overlay coverage for a pair of opacity keyframe sets at
  * leg progress `t`: the incoming layer (on top) plus whatever of
  * the outgoing shows through it. 1 means the overlay is fully
  * present; below 1 the stage shows through and the flight dims.
- * (This is about the overlay — scrim + copy — only. The photos
- * are always fully opaque, so their coverage is 1 by construction.)
+ * (This is about the overlay — scrim + copy — only. The photo is
+ * always fully opaque, so its coverage is 1 by construction.)
  */
 export function coverageAt(
   incoming: { values: number[]; times: number[] },
@@ -124,6 +153,42 @@ export function coverageAt(
   const inc = keyframeValueAt(incoming.values, incoming.times, t);
   const out = keyframeValueAt(outgoing.values, outgoing.times, t);
   return inc + (1 - inc) * out;
+}
+
+export type DroneEase = [number, number, number, number];
+
+export interface DroneScale {
+  /** Scale keyframes for the single photo element over one leg. */
+  values: number[];
+  /** Keyframe times (0–1), same length as values. */
+  times: number[];
+  /** One ease per segment (values.length - 1 entries). */
+  eases: DroneEase[];
+}
+
+/**
+ * The drone's scale keyframes for one leg. A photo-change leg
+ * flies in deep (1 → peak), passes through at the peak, and
+ * reveals by zooming out (peak → 1); the swap happens at
+ * CUT_AT, exactly where the scale peaks. A same-photo leg
+ * (chapter → its room) only drifts — the photo is already the
+ * right one, so there is no fly-in and no swap.
+ */
+export function droneScaleKeyframes(
+  direction: 'forward' | 'back',
+  samePhoto: boolean,
+  mobile: boolean,
+): DroneScale {
+  if (samePhoto) {
+    return { values: [1, ZOOM_SAME_PHOTO], times: [0, 1], eases: [DRONE_DRIFT_EASE] };
+  }
+  const peak =
+    direction === 'back' ? DRONE_PEAK_BACK : mobile ? DRONE_PEAK_MOBILE : DRONE_PEAK_DESKTOP;
+  return {
+    values: [1, peak, 1],
+    times: [0, CUT_AT, 1],
+    eases: [DRONE_IN_EASE, DRONE_OUT_EASE],
+  };
 }
 
 /** Scene indexes the user can land on, in journey order:
@@ -186,12 +251,12 @@ export interface FlightState {
   flight: FlightPlan | null;
   /** The shot fading out during a flight, or null. */
   outgoing: number | null;
-  /** The scene whose photo the base photo element shows. It is the
-      room the user is standing in (or leaving, during a flight).
-      When a leg completes, it becomes the shot that leg revealed —
-      the reveal photo is full-screen by then, so the base takes
-      over its image and the reveal hides. There is no midpoint
-      swap: the reveal grows over the base for the whole leg. */
+  /** The scene whose photo the single photo element shows. It is
+      the room the user is standing in (or leaving, during a
+      flight). At the pass-through — the deep-zoom peak, the
+      midpoint of the leg — it flips to the incoming shot, so the
+      element shows the next room as it zooms out to reveal it.
+      When a leg completes it is the shot that leg revealed. */
   photo: number;
 }
 
@@ -207,12 +272,13 @@ export type FlightAction =
   | { type: 'back' }
   | { type: 'goTo'; target: number }
   | { type: 'completeLeg' }
+  | { type: 'cut'; legIndex: number }
   | { type: 'jump'; target: number };
 
 /**
  * Pure state machine for the locked flight. Any navigation action
  * while a flight is in progress is ignored, so a click (or key)
- * during a flight can never queue a broken state.
+ * during a flight can never queue up broken states.
  */
 export function flightReducer(state: FlightState, action: FlightAction): FlightState {
   switch (action.type) {
@@ -257,9 +323,9 @@ export function flightReducer(state: FlightState, action: FlightAction): FlightS
       const flight = state.flight;
       if (!flight) return state;
       if (flight.legIndex < flight.shots.length - 1) {
-        // The leg just revealed its shot: the reveal photo is
-        // full-screen now, so the base takes over that shot's
-        // image and the reveal hides for the next leg.
+        // The leg just revealed its shot: the photo already
+        // flipped to it at the pass-through, so the base takes
+        // over that shot and the next leg starts from it.
         return {
           ...state,
           flight: { ...flight, legIndex: flight.legIndex + 1 },
@@ -275,6 +341,18 @@ export function flightReducer(state: FlightState, action: FlightAction): FlightS
         outgoing: null,
         photo: flight.destination,
       };
+    }
+    case 'cut': {
+      const flight = state.flight;
+      // A stale cut timer firing after its leg already finished
+      // must be a no-op — otherwise it would flip the photo
+      // mid-way through the next leg.
+      if (!flight || flight.legIndex !== action.legIndex) return state;
+      const shot = flight.shots[flight.legIndex];
+      // A same-photo leg (chapter → its room) shows the same
+      // image either way, so there is nothing to flip.
+      if (SCENES[shot].img === SCENES[state.photo].img) return state;
+      return { ...state, photo: shot };
     }
     case 'jump': {
       if (!isStop(action.target)) return state;
@@ -294,12 +372,14 @@ export interface FlightController {
   direction: 'forward' | 'back';
   /** Duration of the leg in progress, ms (0 when standing still). */
   legMs: number;
-  /** The push-in peak for the flight in progress: a strong push
-      forward, a gentle one back. The base photo zooms to this
-      peak while the next room grows over it. */
-  zoomCut: number;
-  /** The scene whose photo the base photo element shows. It
-      becomes the revealed shot when a leg completes. */
+  /** The drone's scale keyframes for the leg in progress:
+      fly in deep, pass through at the peak, reveal by zooming
+      out (or a gentle drift on a same-photo leg). Memoised on
+      the leg — never on the photo — so the re-render that flips
+      the source at the peak cannot restart the zoom. */
+  scaleKeyframes: DroneScale;
+  /** The scene whose photo the single photo element shows. It
+      flips to the incoming shot at the pass-through. */
   photo: number;
   /** Fly into the next room (ignored while flying / at the end). */
   advance: () => void;
@@ -345,11 +425,13 @@ export function usePrefersReducedMotion(): boolean {
 
 /**
  * The locked flight, owned by the App: the nav jumps and the stage
- * click/keyboard all drive this one controller. One leg = one timer;
- * when the leg's time is up the flight moves to its next shot (or
- * lands). The timer is the clock — the Motion animation runs on the
- * same duration, so they stay in step. Reduced motion jumps
- * instantly instead of flying.
+ * click/keyboard all drive this one controller. One leg = one
+ * timer, plus a cut timer that flips the photo at the pass-through
+ * (the deep-zoom peak, the leg's midpoint); when the leg's time is
+ * up the flight moves to its next shot (or lands). The timers are
+ * the clock — the Motion animation runs on the same duration, so
+ * they stay in step. Reduced motion jumps instantly instead of
+ * flying.
  */
 export function useFlight(): FlightController {
   const [state, dispatch] = useReducer(flightReducer, initialFlightState);
@@ -360,14 +442,37 @@ export function useFlight(): FlightController {
   const incoming = state.flight ? state.flight.shots[state.flight.legIndex] : state.current;
   const direction = state.flight?.direction ?? 'forward';
   const legMs = state.flight ? legMsFor(incoming) : 0;
-  /** The push-in peak for this flight: a strong push forward, a
-      gentle one back. */
-  const zoomCut =
-    direction === 'back' ? ZOOM_CUT_BACK : mobile ? ZOOM_CUT_MOBILE : ZOOM_CUT_DESKTOP;
+  /** Whether this leg shows the same photo as the one being left
+      (chapter → its room). Stable for the whole leg: it depends
+      on `incoming` and `outgoing`, never on `photo` (which flips
+      at the pass-through). */
+  const samePhoto =
+    flying && state.outgoing !== null && SCENES[incoming].img === SCENES[state.outgoing].img;
+  /** The drone's scale keyframes for this leg. Memoised on the
+      leg — never on the photo — so the re-render that flips the
+      source at the peak cannot restart the zoom. */
+  const scaleKeyframes = useMemo(
+    () => droneScaleKeyframes(direction, samePhoto, mobile),
+    [direction, samePhoto, mobile],
+  );
 
   useEffect(() => {
     if (!state.flight) return;
     const t = window.setTimeout(() => dispatch({ type: 'completeLeg' }), legMs);
+    return () => window.clearTimeout(t);
+  }, [state.flight, legMs]);
+
+  // The pass-through: at the leg's midpoint the photo is at its
+  // deep-zoom peak, so the source flips to the incoming shot
+  // exactly when the image is most abstract. The legIndex guards
+  // the cut against a stale timer firing after the leg finished.
+  useEffect(() => {
+    if (!state.flight) return;
+    const legIndex = state.flight.legIndex;
+    const t = window.setTimeout(
+      () => dispatch({ type: 'cut', legIndex }),
+      legMs * CUT_AT,
+    );
     return () => window.clearTimeout(t);
   }, [state.flight, legMs]);
 
@@ -436,7 +541,7 @@ export function useFlight(): FlightController {
     flying,
     direction,
     legMs,
-    zoomCut,
+    scaleKeyframes,
     photo: state.photo,
     advance,
     back,
