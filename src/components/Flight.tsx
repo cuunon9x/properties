@@ -1,17 +1,11 @@
-import { useRef } from 'react';
-import { motion, useScroll, useTransform, type MotionValue } from 'motion/react';
+import { motion, type Transition } from 'motion/react';
 import { asset } from '../lib/assets';
 import {
-  ZOOM_DESKTOP,
-  ZOOM_MOBILE,
-  copyOpacityKeyframes,
-  copyYKeyframes,
-  layerOpacityKeyframes,
-  panelKeyframes,
-  photoScaleKeyframes,
-  scrollToScene,
-  useIsMobile,
-  usePrefersReducedMotion,
+  FLIGHT_EASE,
+  ZOOM_BACK_IN,
+  ZOOM_BACK_OUT,
+  ZOOM_SAME_PHOTO,
+  type FlightController,
 } from '../lib/flight';
 import { RESERVE_SPECS, reserveHref, SCENES, type Scene } from '../data/scenes';
 
@@ -22,51 +16,120 @@ const SCRIM: Record<Scene['kind'], string> = {
   closing: 'scrim-closing',
 };
 
+type LayerMode = 'landed' | 'incoming' | 'outgoing';
+
+interface LayerProps {
+  scene: Scene;
+  mode: LayerMode;
+  direction: 'forward' | 'back';
+  legMs: number;
+  samePhoto: boolean;
+  zoomIn: number;
+  zoomOut: number;
+  onNavigate: (id: string) => void;
+}
+
 /**
- * One room in the flight: photo + scrim + copy, all driven by the
- * shared scroll progress. The photo zooms in across its segment while
- * the layer crossfades with its neighbours, so the next room emerges
- * from within the current one as the camera flies forward.
+ * One room in the flight: photo + scrim + copy. A timed Motion
+ * animation, never scroll-linked. The outgoing photo pushes in (or
+ * pulls out on the way back) and only fades out late in its leg,
+ * while the incoming photo settles in from a slight zoom and fades
+ * in late — the overlap is a brief ~300ms hand-off, never a long
+ * muddy 50/50 dissolve, and there is no blur filter, so the flight
+ * stays crisp. A leg that follows a shot of the same photo
+ * (chapter → its room) does not restart the zoom.
  */
 function FlightLayer({
   scene,
-  index,
-  progress,
-  zoomMax,
-  rise,
-}: {
-  scene: Scene;
-  index: number;
-  progress: MotionValue<number>;
-  zoomMax: number;
-  rise: number;
-}) {
-  const total = SCENES.length;
-  const op = layerOpacityKeyframes(index, total);
-  const opacity = useTransform(progress, op.positions, op.values);
-  // Only the visible layer(s) take pointer events — an invisible
-  // layer stacked on top must not swallow clicks meant for the room below.
-  const pointerEvents = useTransform(opacity, (o) => (o > 0.01 ? 'auto' : 'none'));
-  const sc = photoScaleKeyframes(index, total, zoomMax);
-  const scale = useTransform(progress, sc.positions, sc.values);
-  const co = copyOpacityKeyframes(index, total);
-  const copyOpacity = useTransform(progress, co.positions, co.values);
-  const cy = copyYKeyframes(index, total, rise);
-  const copyY = useTransform(progress, cy.positions, cy.values);
-  const pk = panelKeyframes();
-  const panelOpacity = useTransform(progress, pk.opacity.positions, pk.opacity.values);
-  const panelY = useTransform(progress, pk.y.positions, pk.y.values);
+  mode,
+  direction,
+  legMs,
+  samePhoto,
+  zoomIn,
+  zoomOut,
+  onNavigate,
+}: LayerProps) {
+  const isChapter = scene.kind === 'chapter';
+  const dur = legMs / 1000;
 
-  const copyStyle = { opacity: copyOpacity, y: copyY };
+  // The layer itself: holds, then hands off. Incoming fades in late
+  // (0.6–0.9 of the leg), outgoing fades out late (0.55–0.8).
+  const layerOpacity: number | number[] =
+    mode === 'landed' ? 1 : mode === 'incoming' ? [0, 0, 1] : [1, 1, 0];
+  const layerTransition: Transition =
+    mode === 'landed'
+      ? { duration: 0.9, ease: 'easeOut' }
+      : {
+          duration: dur,
+          times: mode === 'incoming' ? [0, 0.6, 0.9] : [0, 0.55, 0.8],
+          ease: mode === 'incoming' ? 'easeOut' : 'easeIn',
+        };
+
+  // The photo: forward pushes in, back pulls out.
+  const photoInitial =
+    mode === 'incoming' ? (samePhoto ? 1 : direction === 'forward' ? zoomIn : ZOOM_BACK_IN) : 1;
+  const photoScale =
+    mode === 'outgoing'
+      ? direction === 'forward'
+        ? zoomOut
+        : ZOOM_BACK_OUT
+      : mode === 'incoming'
+        ? samePhoto
+          ? ZOOM_SAME_PHOTO
+          : 1
+        : 1;
+  const photoTransition: Transition =
+    mode === 'landed'
+      ? { duration: 0.8, ease: 'easeOut' }
+      : { duration: dur, ease: FLIGHT_EASE };
+
+  // Copy: the room's headline rises in late, once the room is
+  // mostly there; a chapter line is the focus, so it comes in
+  // early. Outgoing copy gets out of the way fast.
+  const copyInitial = { opacity: 0, y: isChapter ? 20 : 28 };
+  const copyAnimate = mode === 'outgoing' ? { opacity: 0, y: -16 } : { opacity: 1, y: 0 };
+  const copyTransition: Transition =
+    mode === 'outgoing'
+      ? { duration: 0.3, ease: 'easeIn' }
+      : {
+          delay: mode === 'incoming' ? (isChapter ? 0.2 : 0.7) * dur : 0.25,
+          duration: 0.5,
+          ease: 'easeOut',
+        };
+  const copyProps = {
+    initial: copyInitial,
+    animate: copyAnimate,
+    transition: copyTransition,
+  };
+  // The watermark shares the hero copy's fade but must not animate
+  // `y` — its CSS translate(-50%, -50%) centres it, and a Motion
+  // transform would override that.
+  const markTransition: Transition =
+    mode === 'outgoing'
+      ? { duration: 0.3, ease: 'easeIn' }
+      : {
+          delay: mode === 'incoming' ? 0.7 * dur : 0.25,
+          duration: 0.5,
+          ease: 'easeOut',
+        };
 
   return (
     <motion.div
       className={`flight-layer scene-${scene.kind}`}
       data-scene={scene.id}
-      style={{ opacity, pointerEvents }}
+      initial={{ opacity: 0 }}
+      animate={{ opacity: layerOpacity }}
+      transition={layerTransition}
+      style={{ zIndex: mode === 'outgoing' ? 1 : 2 }}
       aria-label={scene.kind === 'hero' ? 'SARAB' : scene.title}
     >
-      <motion.div className="photo" style={{ scale }} aria-hidden="true">
+      <motion.div
+        className="photo"
+        initial={{ scale: photoInitial }}
+        animate={{ scale: photoScale }}
+        transition={photoTransition}
+        aria-hidden="true"
+      >
         <img className="photo-img" src={asset(scene.img)} alt="" />
       </motion.div>
       <div className={`scrim ${SCRIM[scene.kind]}`} />
@@ -76,11 +139,13 @@ function FlightLayer({
           <motion.span
             className="watermark"
             aria-hidden="true"
-            style={{ opacity: copyOpacity }}
+            initial={{ opacity: 0 }}
+            animate={{ opacity: mode === 'outgoing' ? 0 : 1 }}
+            transition={markTransition}
           >
             SARAB
           </motion.span>
-          <motion.div className="hero-copy" style={copyStyle}>
+          <motion.div className="hero-copy" {...copyProps}>
             {scene.eyebrow && <p className="eyebrow">{scene.eyebrow}</p>}
             <h1 className="hero-title">{scene.title}</h1>
             {scene.sub && <p className="hero-sub">{scene.sub}</p>}
@@ -90,35 +155,24 @@ function FlightLayer({
               href="#reserve"
               onClick={(e) => {
                 e.preventDefault();
-                scrollToScene('reserve');
+                e.stopPropagation();
+                onNavigate('reserve');
               }}
             >
               Reserve
             </a>
           </motion.div>
-          <motion.a
-            className="scroll-hint"
-            href="#pool"
-            aria-label="Scroll to the pool deck"
-            style={{ opacity: copyOpacity }}
-            onClick={(e) => {
-              e.preventDefault();
-              scrollToScene('pool');
-            }}
-          >
-            <span aria-hidden="true" />
-          </motion.a>
         </>
       )}
 
       {scene.kind === 'chapter' && (
-        <motion.div className="chapter-copy" style={copyStyle}>
+        <motion.div className="chapter-copy" {...copyProps}>
           <p className="chapter-line">{scene.title}</p>
         </motion.div>
       )}
 
       {scene.kind === 'photo' && (
-        <motion.div className="photo-copy" style={copyStyle}>
+        <motion.div className="photo-copy" {...copyProps}>
           {scene.eyebrow && <p className="eyebrow">{scene.eyebrow}</p>}
           <h2 className="photo-title">{scene.title}</h2>
           {scene.sub && <p className="photo-sub">{scene.sub}</p>}
@@ -128,12 +182,18 @@ function FlightLayer({
 
       {scene.kind === 'closing' && (
         <>
-          <motion.div className="closing-copy" style={copyStyle}>
+          <motion.div className="closing-copy" {...copyProps}>
             <p className="chapter-line">{scene.title}</p>
           </motion.div>
           <motion.div
             className="reserve-panel"
-            style={{ opacity: panelOpacity, y: panelY }}
+            initial={{ y: '100%', opacity: 0 }}
+            animate={mode === 'outgoing' ? { y: '0%', opacity: 0 } : { y: '0%', opacity: 1 }}
+            transition={
+              mode === 'incoming'
+                ? { delay: 0.8, duration: 0.6, ease: FLIGHT_EASE }
+                : { duration: 0.3, ease: 'easeOut' }
+            }
           >
             <p className="reserve-eyebrow">SARAB · PENTHOUSE 01</p>
             <h2 className="reserve-title">Reserve a private viewing</h2>
@@ -142,7 +202,7 @@ function FlightLayer({
                 <li key={s}>{s}</li>
               ))}
             </ul>
-            <a className="reserve-btn" href={reserveHref()}>
+            <a className="reserve-btn" href={reserveHref()} onClick={(e) => e.stopPropagation()}>
               Reserve a viewing
             </a>
             <p className="reserve-note">Released by invitation</p>
@@ -154,42 +214,78 @@ function FlightLayer({
 }
 
 /**
- * The pinned scroll-driven camera flight.
- * One tall container (one viewport of scroll per scene) holds a sticky
- * full-screen stage. Scroll progress drives each room's photo zoom and
- * the crossfades between rooms, so the camera flies forward into the
- * property instead of the page scrolling past stacked banners.
+ * The locked, click-driven camera flight.
+ * One fixed full-screen stage, no scrolling: clicking the stage (or
+ * a key) flies the camera into the next room. The flight is a timed
+ * Motion animation driven by a state machine (see lib/flight.ts);
+ * chapter lines are doorway beats inside the flight into a room,
+ * and the reserve panel is the final stop.
  */
-export default function Flight() {
-  const containerRef = useRef<HTMLDivElement>(null);
-  const { scrollYProgress } = useScroll({
-    target: containerRef,
-    offset: ['start start', 'end end'],
-  });
-  const isMobile = useIsMobile();
-  const reduced = usePrefersReducedMotion();
-  const zoomMax = reduced ? 1 : isMobile ? ZOOM_MOBILE : ZOOM_DESKTOP;
-  const rise = reduced ? 0 : 28;
+export default function Flight({ controller }: { controller: FlightController }) {
+  const { current, incoming, outgoing, flying, direction, legMs, zoomIn, zoomOut } = controller;
+
+  const layers: { index: number; mode: LayerMode }[] = [];
+  if (flying) {
+    if (outgoing !== null) layers.push({ index: outgoing, mode: 'outgoing' });
+    layers.push({ index: incoming, mode: 'incoming' });
+  } else {
+    layers.push({ index: current, mode: 'landed' });
+  }
+  const samePhoto =
+    flying && outgoing !== null && SCENES[incoming].img === SCENES[outgoing].img;
+
+  const hint =
+    !flying && current !== SCENES.length - 1
+      ? current === 0
+        ? 'Click to step inside'
+        : 'Click to continue'
+      : null;
 
   return (
     <div
-      ref={containerRef}
       id="flight"
       className="flight"
-      style={{ height: `${SCENES.length * 100}svh` }}
+      onClick={controller.advance}
+      tabIndex={0}
+      role="group"
+      aria-label="SARAB — click, or press the Right arrow key, to step inside"
     >
-      <div className="flight-stage">
-        {SCENES.map((scene, i) => (
-          <FlightLayer
-            key={scene.id}
-            scene={scene}
-            index={i}
-            progress={scrollYProgress}
-            zoomMax={zoomMax}
-            rise={rise}
-          />
-        ))}
-      </div>
+      {layers.map(({ index, mode }) => (
+        <FlightLayer
+          key={SCENES[index].id}
+          scene={SCENES[index]}
+          mode={mode}
+          direction={direction}
+          legMs={legMs}
+          samePhoto={samePhoto}
+          zoomIn={zoomIn}
+          zoomOut={zoomOut}
+          onNavigate={controller.goToScene}
+        />
+      ))}
+
+      {!flying && current !== 0 && (
+        <button
+          type="button"
+          className="back-btn"
+          aria-label="Back to the previous room"
+          onClick={(e) => {
+            e.stopPropagation();
+            controller.back();
+          }}
+        >
+          <span aria-hidden="true">←</span> Back
+        </button>
+      )}
+
+      {hint && (
+        <div className="click-hint" aria-hidden="true">
+          <span>{hint}</span>
+          <span className="click-hint-arrow" aria-hidden="true">
+            →
+          </span>
+        </div>
+      )}
     </div>
   );
 }

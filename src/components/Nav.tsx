@@ -1,37 +1,27 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { NAV_LINKS, reserveHref } from '../data/scenes';
-import { scrollToScene } from '../lib/flight';
 
 /**
  * Slim fixed top navigation, as in the reel: SARAB wordmark left,
  * centre pill links (TOWER / LIVING / SUITES), a RESERVE A VIEWING
  * pill button and a menu icon right. On a phone the centre links
  * hide and the menu icon opens a full-screen overlay menu.
- * The bar gains a dark translucent background once the page scrolls.
- * Links scroll to their scene's offset inside the pinned flight
- * (there are no stacked sections to anchor to), so they call
- * scrollToScene instead of relying on the href jump.
+ * The site is locked (no scroll), so the bar always carries its
+ * dark translucent background. Links fly to their room via
+ * onNavigate — there is nothing to scroll to.
  */
-export default function Nav() {
-  const [scrolled, setScrolled] = useState(false);
+export default function Nav({ onNavigate }: { onNavigate: (target: string) => void }) {
   const [menuOpen, setMenuOpen] = useState(false);
-
-  useEffect(() => {
-    const onScroll = () => setScrolled(window.scrollY > 40);
-    onScroll();
-    window.addEventListener('scroll', onScroll, { passive: true });
-    return () => window.removeEventListener('scroll', onScroll);
-  }, []);
 
   const go = (target: string) => (e: React.MouseEvent) => {
     e.preventDefault();
     setMenuOpen(false);
-    scrollToScene(target);
+    onNavigate(target);
   };
 
   return (
     <>
-      <header className={`nav${scrolled ? ' scrolled' : ''}`}>
+      <header className="nav scrolled">
         <a
           className="nav-wordmark"
           href="#tower"
