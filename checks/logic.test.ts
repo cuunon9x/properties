@@ -15,22 +15,25 @@ import {
 } from '../src/data/scenes';
 import {
   CHAPTER_MS,
+  CUT_AT,
+  CUT_WINDOW,
   FLIGHT_MS,
   OPACITY_INCOMING,
+  OPACITY_INCOMING_SAME,
   OPACITY_OUTGOING,
+  OPACITY_OUTGOING_SAME,
   STOPS,
-  ZOOM_BACK_IN,
-  ZOOM_BACK_OUT,
-  ZOOM_IN_DESKTOP,
-  ZOOM_IN_MOBILE,
-  ZOOM_OUT_DESKTOP,
-  ZOOM_OUT_MOBILE,
+  ZOOM_CUT_BACK,
+  ZOOM_CUT_DESKTOP,
+  ZOOM_CUT_MOBILE,
   ZOOM_SAME_PHOTO,
   chapterBefore,
   flightCoverageAt,
+  flightCoverageSameAt,
   flightReducer,
   initialFlightState,
   isStop,
+  keyframeValueAt,
   legMsFor,
   nextStop,
   prevStop,
@@ -175,34 +178,54 @@ describe('flight state machine', () => {
 });
 
 describe('flight hand-off (no flicker)', () => {
-  it('the hand-off never dips: the stage is always fully covered by a photo', () => {
-    // The incoming is fully opaque before the outgoing starts to
-    // leave, so at every moment at least one layer is opaque and
-    // the dark stage can never show through mid-flight.
-    for (let i = 0; i <= 100; i++) {
-      const t = i / 100;
-      expect(flightCoverageAt(t)).toBeGreaterThanOrEqual(0.99);
+  it('the zoom-cut swaps in one instant: the stage is fully covered except for a ~14ms cut', () => {
+    // The incoming stays hidden for the first half, swaps in at the
+    // midpoint, and the outgoing leaves at the same instant — a
+    // single photo is ever visible, so a mobile GPU never composites
+    // two large alpha-blended photos. The only dip is the cut window
+    // itself (~14ms, under one frame): a cut, not a dimming pulse.
+    const dipped: number[] = [];
+    for (let i = 0; i <= 1000; i++) {
+      const t = i / 1000;
+      if (flightCoverageAt(t) < 0.99) dipped.push(t);
+    }
+    // The cut exists (the swap is real) but is brief and confined
+    // to the midpoint.
+    expect(dipped.length).toBeGreaterThan(0);
+    expect(dipped.length).toBeLessThanOrEqual(20);
+    for (const t of dipped) {
+      expect(t).toBeGreaterThanOrEqual(CUT_AT - 0.005);
+      expect(t).toBeLessThanOrEqual(CUT_AT + CUT_WINDOW + 0.005);
     }
   });
 
-  it('the incoming is fully opaque before the outgoing starts to leave', () => {
-    const incomingDone = OPACITY_INCOMING.times[OPACITY_INCOMING.times.length - 1];
-    const outgoingStarts = OPACITY_OUTGOING.times[1];
+  it('the swap is instant: the incoming is opaque and the outgoing gone by the cut', () => {
+    const after = CUT_AT + CUT_WINDOW;
+    expect(keyframeValueAt(OPACITY_INCOMING.values, OPACITY_INCOMING.times, after)).toBe(1);
+    expect(keyframeValueAt(OPACITY_OUTGOING.values, OPACITY_OUTGOING.times, after)).toBe(0);
+    const before = CUT_AT - 0.01;
+    expect(keyframeValueAt(OPACITY_INCOMING.values, OPACITY_INCOMING.times, before)).toBe(0);
+    expect(keyframeValueAt(OPACITY_OUTGOING.values, OPACITY_OUTGOING.times, before)).toBe(1);
+  });
+
+  it('the same-photo hand-off never dips (identical pixels crossfade)', () => {
+    // A chapter into its room shows the same photo in both layers,
+    // so the crossfade is invisible — only the scrim and copy
+    // dissolve — and the stage is always fully covered.
+    for (let i = 0; i <= 100; i++) {
+      const t = i / 100;
+      expect(flightCoverageSameAt(t)).toBeGreaterThanOrEqual(0.99);
+    }
+    const incomingDone =
+      OPACITY_INCOMING_SAME.times[OPACITY_INCOMING_SAME.times.length - 1];
+    const outgoingStarts = OPACITY_OUTGOING_SAME.times[1];
     expect(incomingDone).toBeLessThanOrEqual(outgoingStarts);
   });
 
   it('no photo scale ever drops below 1 while visible', () => {
     // A photo scaled below 1 no longer covers the viewport and the
     // dark stage shows at the edges — a flicker.
-    for (const s of [
-      ZOOM_IN_DESKTOP,
-      ZOOM_IN_MOBILE,
-      ZOOM_OUT_DESKTOP,
-      ZOOM_OUT_MOBILE,
-      ZOOM_BACK_IN,
-      ZOOM_BACK_OUT,
-      ZOOM_SAME_PHOTO,
-    ]) {
+    for (const s of [ZOOM_CUT_DESKTOP, ZOOM_CUT_MOBILE, ZOOM_CUT_BACK, ZOOM_SAME_PHOTO]) {
       expect(s).toBeGreaterThanOrEqual(1);
     }
   });
