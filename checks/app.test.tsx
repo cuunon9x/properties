@@ -195,6 +195,14 @@ describe('SARAB app', () => {
       const m = /scale\(([\d.]+)\)/.exec(el.style.transform);
       return m ? parseFloat(m[1]) : 1;
     };
+    const zOf = (el: HTMLElement): number => {
+      const m = /translateZ\((-?[\d.]+)px\)/.exec(el.style.transform);
+      return m ? parseFloat(m[1]) : 0;
+    };
+    const rxOf = (el: HTMLElement): number => {
+      const m = /rotateX\((-?[\d.]+)deg\)/.exec(el.style.transform);
+      return m ? parseFloat(m[1]) : 0;
+    };
 
     // On mount the single photo is the tower.
     expect(photoImg().getAttribute('src')).toContain('hero-tower.webp');
@@ -217,16 +225,20 @@ describe('SARAB app', () => {
     expect(photoImg().getAttribute('src')).toContain('hero-tower.webp');
     expect(container.querySelectorAll('#flight .photo-img').length).toBe(2);
     // Mid-dissolve the incoming layer is partly visible (opacity
-    // between 0 and 1), and both layers share the same zoom — they
-    // are the same shot at the same scale, so the morph is clean.
+    // between 0 and 1), and both layers share the same 3D pose —
+    // they bind the same zMV / scaleMV / rxMV, so they fly
+    // identically and the morph does not slide, tilt or float
+    // relative to the base.
     await waitLeg(DISSOLVE_MS / 2);
     const opacity = parseFloat(dissolveLayer()?.style.opacity || '0');
     expect(opacity).toBeGreaterThan(0);
     expect(opacity).toBeLessThan(1);
-    expect(scaleOf(dissolveLayer()!)).toBeCloseTo(
-      scaleOf(container.querySelector('#flight .photo:not(.photo-dissolve)') as HTMLElement),
-      1,
-    );
+    const basePhoto = container.querySelector(
+      '#flight .photo:not(.photo-dissolve)',
+    ) as HTMLElement;
+    expect(scaleOf(dissolveLayer()!)).toBeCloseTo(scaleOf(basePhoto), 1);
+    expect(zOf(dissolveLayer()!)).toBeCloseTo(zOf(basePhoto), 0);
+    expect(rxOf(dissolveLayer()!)).toBeCloseTo(rxOf(basePhoto), 0);
     // After the dissolve the base flips to the pool and the
     // dissolve layer unmounts — back to one photo. The dissolve
     // runs 280ms from the pass-through (~800ms), but Motion
@@ -244,6 +256,58 @@ describe('SARAB app', () => {
     expect(landedScenes(container)).toEqual(['pool']);
     expect(photoImg().getAttribute('src')).toContain('pool-deck.webp');
     expect(container.querySelectorAll('#flight .photo-img').length).toBe(1);
+  });
+
+  it('the drone flies in 3D: translateZ pulls back then drives forward, rotateX tilts and levels', async () => {
+    // The user said it plainly: every version so far was only a
+    // 2D zoom (a flat photo getting bigger), not a 3D drone. The
+    // flight is now a real 3D move under a stage perspective:
+    // the photo pulls back to a far, nose-down pose (z -600,
+    // rotateX 6°) and then dives forward to the peak (z 0,
+    // level), and the apparent growth comes from the perspective,
+    // not the scale. Read the transform off the element: the
+    // depth (translateZ) and the pitch (rotateX) must provably
+    // move during the flight, and the photo must settle back to
+    // its rest hover (z -150, level, scale 1) on landing.
+    vi.useFakeTimers();
+    const { container } = render(<App />);
+    const stage = container.querySelector('#flight') as HTMLElement;
+    const photo = () => container.querySelector('#flight .photo') as HTMLElement;
+    const scaleOf = (el: HTMLElement): number => {
+      const m = /scale\(([\d.]+)\)/.exec(el.style.transform);
+      return m ? parseFloat(m[1]) : 1;
+    };
+    const zOf = (el: HTMLElement): number => {
+      const m = /translateZ\((-?[\d.]+)px\)/.exec(el.style.transform);
+      return m ? parseFloat(m[1]) : 0;
+    };
+    const rxOf = (el: HTMLElement): number => {
+      const m = /rotateX\((-?[\d.]+)deg\)/.exec(el.style.transform);
+      return m ? parseFloat(m[1]) : 0;
+    };
+    expect(scaleOf(photo())).toBe(1);
+    fireEvent.click(stage);
+    // ~300ms into the 800ms fly-in (the wind-up, ~200ms, then the
+    // dive): the camera has pulled back deep and is pitched down.
+    // Loose bounds — the ease-in starts slow, so the exact depth
+    // at 300ms depends on the rAF tick — but it must clearly have
+    // pulled back from its rest hover and tilted.
+    await waitLeg(300);
+    expect(zOf(photo())).toBeLessThan(-200);
+    expect(rxOf(photo())).toBeGreaterThan(1);
+    // ~700ms into the fly-in (approaching the peak): the camera
+    // has driven forward from the far pose and is levelling out,
+    // and the scale is well on its way to its 1.5x peak.
+    await waitLeg(400);
+    expect(zOf(photo())).toBeGreaterThan(-400);
+    expect(rxOf(photo())).toBeLessThan(5);
+    expect(scaleOf(photo())).toBeGreaterThan(1.3);
+    // After the flight lands, the photo settles back to its rest
+    // hover: z -150, level, scale 1.
+    await waitLeg(LEG_MS);
+    expect(zOf(photo())).toBeCloseTo(-150, 0);
+    expect(rxOf(photo())).toBeCloseTo(0, 0);
+    expect(scaleOf(photo())).toBe(1);
   });
 
   it('the drone zoom actually runs: the photo scale rises toward 1.5 mid-flight and settles to 1', async () => {

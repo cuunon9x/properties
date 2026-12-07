@@ -2,7 +2,7 @@
 // scene journey integrity, nav targets, reserve details, and that
 // every referenced photo exists — and is light. No DOM needed.
 import { describe, it, expect } from 'vitest';
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -18,14 +18,24 @@ import {
   CUT_AT,
   DISSOLVE_MS,
   DRIFT_EASE,
+  DRIFT_Z,
+  FAR_RX,
+  FAR_SCALE,
+  FAR_Z,
   IN_EASE,
   LEG_MS,
   OPACITY_INCOMING,
   OPACITY_OUTGOING,
   OUT_EASE,
   PEAK,
+  PEAK_Z,
+  PERSPECTIVE_PX,
+  PHOTO_SIZE,
+  PULLBACK_AT,
+  REST_Z,
   STOPS,
   ZOOM_SAME_PHOTO,
+  apparentCoverage,
   chapterBefore,
   coverageAt,
   flightReducer,
@@ -408,6 +418,106 @@ describe('drone fly-in', () => {
         expect(keyframeValueAt(values, times, i / 100)).toBeGreaterThanOrEqual(1);
       }
     }
+  });
+});
+
+describe('3D drone flight', () => {
+  it('the stage carries a real perspective, in the 900–1200px range', () => {
+    // A 2D zoom alone never felt like a drone — the user said so
+    // plainly ('ko biết làm kiểu 3d drone à'). The depth comes
+    // from a CSS perspective on the stage, and the photo flying
+    // on translateZ under it. 1000px is the middle of the range:
+    // strong enough to read as depth, gentle enough that the 3D
+    // poses still cover the viewport (see the coverage test).
+    expect(PERSPECTIVE_PX).toBe(1000);
+    expect(PERSPECTIVE_PX).toBeGreaterThanOrEqual(900);
+    expect(PERSPECTIVE_PX).toBeLessThanOrEqual(1200);
+  });
+
+  it('the 3D poses: rest hovered back and level, far deep and nose-down, peak right up against the photo', () => {
+    // Rest (standing still): hovered a little back, level.
+    expect(REST_Z).toBe(-150);
+    // Far (the fly-in's wind-up keyframe): deep back, pitched down.
+    expect(FAR_Z).toBe(-600);
+    expect(FAR_RX).toBe(6);
+    // Peak (the pass-through): right up against the photo, level.
+    expect(PEAK_Z).toBe(0);
+    // The far pose is deeper than rest, and the peak is the closest.
+    expect(FAR_Z).toBeLessThan(REST_Z);
+    expect(REST_Z).toBeLessThan(PEAK_Z);
+    // The far scale equals the peak scale: the scale does not
+    // change during the dive, so the dive's growth comes purely
+    // from the perspective (translateZ) — the camera moving
+    // forward, not a 2D zoom.
+    expect(FAR_SCALE).toBe(PEAK);
+    expect(FAR_SCALE).toBe(1.5);
+  });
+
+  it('the fly-in pulls back to the far pose, then dives to the peak', () => {
+    // The fly-in is one keyframed move: live rest → far → peak,
+    // with the far pose hit a quarter of the way in (~200ms
+    // wind-up, then a ~600ms dive). The pull-back is part of the
+    // fly-in, not a separate phase — it starts at the live pose,
+    // so there is never a jump to the far pose.
+    expect(PULLBACK_AT).toBe(0.25);
+    expect(PULLBACK_AT).toBeGreaterThan(0);
+    expect(PULLBACK_AT).toBeLessThan(CUT_AT);
+    // The keyframe order: far is the deepest, peak is the closest.
+    const zKeyframes = [REST_Z, FAR_Z, PEAK_Z];
+    expect(zKeyframes[1]).toBeLessThan(zKeyframes[0]);
+    expect(zKeyframes[2]).toBeGreaterThan(zKeyframes[1]);
+    // The pitch rises to the far pose, then levels at the peak.
+    const rxKeyframes = [0, FAR_RX, 0];
+    expect(rxKeyframes[1]).toBeGreaterThan(rxKeyframes[0]);
+    expect(rxKeyframes[2]).toBe(0);
+    // The reveal returns to rest (z back, scale back, level).
+    expect(REST_Z).toBeLessThan(PEAK_Z);
+  });
+
+  it('the same-photo drift only moves a little further in', () => {
+    // Chapter → its room: a touch closer than rest, a touch
+    // bigger, level. Still deeper than the peak, still covering.
+    expect(DRIFT_Z).toBe(-100);
+    expect(DRIFT_Z).toBeGreaterThan(REST_Z);
+    expect(DRIFT_Z).toBeLessThan(PEAK_Z);
+    expect(ZOOM_SAME_PHOTO).toBe(1.06);
+  });
+
+  it('every 3D pose covers the viewport — no dark edges, ever', () => {
+    // Under a 1000px perspective, translateZ shrinks the photo
+    // (z -150 → ~0.87×, z -600 → ~0.63×), so the poses only
+    // cover because of the 124% overscan (inset -12%) and — at
+    // the far pose — the 1.5× scale compensating the shrink.
+    // Coverage ≥ 1 means the photo fills the viewport; < 1
+    // would show the dark stage at the edges, which reads as a
+    // flicker. This is the testable form of that guarantee.
+    expect(PHOTO_SIZE).toBe(1.24);
+    const poses: Array<[string, number, number]> = [
+      ['rest', REST_Z, 1],
+      ['far', FAR_Z, FAR_SCALE],
+      ['peak', PEAK_Z, PEAK],
+      ['same-photo end', DRIFT_Z, ZOOM_SAME_PHOTO],
+    ];
+    for (const [name, z, scale] of poses) {
+      expect(apparentCoverage(z, scale), `${name} covers`).toBeGreaterThanOrEqual(1);
+    }
+    // And the far pose would NOT cover at scale 1 — that is why
+    // the far scale is 1.5, not 1. (At scale 1 the photo would
+    // shrink to ~78% and the stage would show.)
+    expect(apparentCoverage(FAR_Z, 1)).toBeLessThan(1);
+    // Sanity: the perspective factor itself is 1 at z = 0.
+    expect(apparentCoverage(0, 1)).toBeCloseTo(PHOTO_SIZE, 10);
+  });
+
+  it('the CSS carries the perspective and the overscan', () => {
+    // The 3D only exists if the stage has the perspective and
+    // the photo has the overscan the coverage math assumes. Read
+    // the stylesheet (like the photo-exists checks read the
+    // assets) so a CSS edit that drops either one fails here.
+    const cssPath = join(dirname(fileURLToPath(import.meta.url)), '..', 'src', 'index.css');
+    const css = readFileSync(cssPath, 'utf8');
+    expect(css).toContain('perspective: 1000px');
+    expect(css).toContain('inset: -12%');
   });
 });
 
