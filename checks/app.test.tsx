@@ -11,7 +11,7 @@ import { render, screen, fireEvent, cleanup } from '@testing-library/react';
 import { act } from 'react';
 import App from '../src/App';
 import { reserveHref } from '../src/data/scenes';
-import { CHAPTER_MS, CUT_AT, FLIGHT_MS, legMsFor } from '../src/lib/flight';
+import { CHAPTER_MS, CHAPTER_MS_MOBILE, CUT_AT, FLIGHT_MS, FLIGHT_MS_MOBILE, legMsFor } from '../src/lib/flight';
 
 function stubMatchMedia() {
   Object.defineProperty(window, 'matchMedia', {
@@ -189,7 +189,7 @@ describe('SARAB app', () => {
     fireEvent.click(stage);
     // Before the pass-through the single photo is still the tower,
     // flying in deep. There is still only one photo element.
-    await waitLeg(legMsFor(1, 'forward') * CUT_AT - 1);
+    await waitLeg(legMsFor(1) * CUT_AT - 1);
     expect(photoImg().getAttribute('src')).toContain('hero-tower.webp');
     expect(container.querySelectorAll('#flight .photo-img').length).toBe(1);
     // At the peak the source flips to the pool — the pass-through.
@@ -201,7 +201,7 @@ describe('SARAB app', () => {
     expect(container.querySelectorAll('#flight .photo-img').length).toBe(1);
     expect((container.querySelector('#flight .photo') as HTMLElement).style.opacity).toBe('');
     // The flight lands on the pool; the single photo is the pool.
-    await waitLeg(legMsFor(1, 'forward') * (1 - CUT_AT));
+    await waitLeg(legMsFor(1) * (1 - CUT_AT));
     expect(landedScenes(container)).toEqual(['pool']);
     expect(photoImg().getAttribute('src')).toContain('pool-deck.webp');
     expect(container.querySelectorAll('#flight .photo-img').length).toBe(1);
@@ -311,6 +311,81 @@ describe('SARAB app', () => {
     await waitLeg(CHAPTER_MS - 700);
     expect(photoImg().getAttribute('src')).toContain('living-room.webp');
     await waitLeg(FLIGHT_MS);
+    expect(landedScenes(container)).toEqual(['living']);
+    expect(photoImg().getAttribute('src')).toContain('living-room.webp');
+    expect(screen.getByText('The Living Room')).toBeTruthy();
+  });
+
+  it('on a phone the flight is gentler: a shallower peak and a longer chapter leg', async () => {
+    // On a portrait phone the landscape photo is cropped to a
+    // narrow vertical slice, so a deep zoom is both more intense
+    // and heavier on the GPU — the user still reported the 'Step
+    // inside.' leg as chaotic ('vẫn loạn nguyên, chưa fix bất kể
+    // gì') after the desktop chapter leg was fixed and verified
+    // smooth. On a phone the flight peaks at 1.5x (not 2.2x) and
+    // every leg lasts 2000ms (not 1800ms / 1600ms). This test
+    // renders with a phone viewport (matchMedia max-width: 900px
+    // matches) and proves the gentler parameters run end to end
+    // through the real hook.
+    Object.defineProperty(window, 'matchMedia', {
+      value: vi.fn().mockImplementation((q: string) => ({
+        matches: q.includes('max-width'),
+        media: q,
+        onchange: null,
+        addListener() {},
+        removeListener() {},
+        addEventListener() {},
+        removeEventListener() {},
+        dispatchEvent() {
+          return false;
+        },
+      })),
+      writable: true,
+      configurable: true,
+    });
+    vi.useFakeTimers();
+    const { container } = render(<App />);
+    const stage = container.querySelector('#flight') as HTMLElement;
+    const photo = () => container.querySelector('#flight .photo') as HTMLElement;
+    const photoImg = () =>
+      container.querySelector('#flight .photo > .photo-img') as HTMLImageElement;
+    const scaleOf = (el: HTMLElement): number => {
+      const m = /scale\(([\d.]+)\)/.exec(el.style.transform);
+      return m ? parseFloat(m[1]) : 1;
+    };
+    const click = () => fireEvent.click(stage);
+
+    // Tower → pool is a room leg: on a phone it lasts 2000ms and
+    // peaks at 1.5x, not 1800ms / 2.2x.
+    click();
+    // 900ms into the 2000ms leg (fly-in is 1000ms): the zoom is
+    // running — above 1.2 — but never above the 1.5x mobile peak.
+    await advanceMs(900);
+    expect(scaleOf(photo())).toBeGreaterThan(1.2);
+    expect(scaleOf(photo())).toBeLessThan(1.5);
+    // The leg is NOT done at the desktop duration (1800ms): the
+    // pool has not landed yet.
+    await waitLeg(900);
+    expect(landedScenes(container)).toEqual([]);
+    await waitLeg(FLIGHT_MS_MOBILE - 1800);
+    expect(landedScenes(container)).toEqual(['pool']);
+
+    // Pool → living 'Step inside.' is a chapter leg: on a phone
+    // it lasts 2000ms (not 1600ms) and peaks at 1.5x.
+    click();
+    await advanceMs(900);
+    expect(scaleOf(photo())).toBeGreaterThan(1.2);
+    expect(scaleOf(photo())).toBeLessThan(1.5);
+    // The pass-through is at the 1000ms midpoint, not at 800ms:
+    // at 900ms the photo is still the pool.
+    expect(photoImg().getAttribute('src')).toContain('pool-deck.webp');
+    await waitLeg(200);
+    expect(photoImg().getAttribute('src')).toContain('living-room.webp');
+    // The chapter leg completes at 2000ms; the same-photo drift
+    // leg (also 2000ms on a phone) then settles onto the living room.
+    await waitLeg(CHAPTER_MS_MOBILE - 1100);
+    expect(layerMode(container, 'living')).toBe('incoming');
+    await waitLeg(FLIGHT_MS_MOBILE);
     expect(landedScenes(container)).toEqual(['living']);
     expect(photoImg().getAttribute('src')).toContain('living-room.webp');
     expect(screen.getByText('The Living Room')).toBeTruthy();

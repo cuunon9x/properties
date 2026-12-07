@@ -16,15 +16,18 @@ import {
 import {
   CHAPTER_COPY_AT,
   CHAPTER_MS,
+  CHAPTER_MS_MOBILE,
   CHAPTER_OUT_EASE,
   CUT_AT,
   DRONE_DRIFT_EASE,
   DRONE_IN_EASE,
   DRONE_OUT_EASE,
   DRONE_PEAK_BACK,
+  DRONE_PEAK_BACK_MOBILE,
   DRONE_PEAK_DESKTOP,
   DRONE_PEAK_MOBILE,
   FLIGHT_MS,
+  FLIGHT_MS_MOBILE,
   OPACITY_INCOMING,
   OPACITY_OUTGOING,
   STOPS,
@@ -192,11 +195,12 @@ describe('drone fly-in', () => {
     expect(keyframeValueAt(fwd.values, fwd.times, 0)).toBe(1);
     expect(keyframeValueAt(fwd.values, fwd.times, CUT_AT)).toBe(DRONE_PEAK_DESKTOP);
     expect(keyframeValueAt(fwd.values, fwd.times, 1)).toBe(1);
-    // Mobile is slightly shallower, so the peak stays recognisable.
+    // Mobile is much shallower, so the peak stays recognisable
+    // detail and the per-frame GPU cost stays low.
     const mob = droneScaleKeyframes('forward', false, true);
     expect(mob.values[1]).toBe(DRONE_PEAK_MOBILE);
-    expect(DRONE_PEAK_MOBILE).toBeGreaterThanOrEqual(2.0);
-    expect(DRONE_PEAK_MOBILE).toBeLessThanOrEqual(DRONE_PEAK_DESKTOP);
+    expect(DRONE_PEAK_MOBILE).toBe(1.5);
+    expect(DRONE_PEAK_MOBILE).toBeLessThan(DRONE_PEAK_DESKTOP);
     // The scale only rises to the peak, then only falls.
     let prev = 1;
     for (let i = 1; i <= 100; i++) {
@@ -271,10 +275,17 @@ describe('drone fly-in', () => {
     // entered, rather than flying deep again.
     expect(DRONE_PEAK_BACK).toBeGreaterThan(1);
     expect(DRONE_PEAK_BACK).toBeLessThan(DRONE_PEAK_DESKTOP);
-    expect(DRONE_PEAK_BACK).toBeLessThan(DRONE_PEAK_MOBILE);
     const back = droneScaleKeyframes('back', false, false);
     expect(back.values).toEqual([1, DRONE_PEAK_BACK, 1]);
     expect(back.times).toEqual([0, CUT_AT, 1]);
+    // On a phone the back pass-through is shallower still (1.3x),
+    // and it stays shallower than the forward peak on both.
+    expect(DRONE_PEAK_BACK_MOBILE).toBe(1.3);
+    expect(DRONE_PEAK_BACK_MOBILE).toBeLessThan(DRONE_PEAK_BACK);
+    expect(DRONE_PEAK_BACK_MOBILE).toBeLessThan(DRONE_PEAK_MOBILE);
+    const backMob = droneScaleKeyframes('back', false, true);
+    expect(backMob.values).toEqual([1, DRONE_PEAK_BACK_MOBILE, 1]);
+    expect(backMob.times).toEqual([0, CUT_AT, 1]);
   });
 
   it('the flight is unhurried', () => {
@@ -290,6 +301,50 @@ describe('drone fly-in', () => {
     expect(FLIGHT_MS).toBe(1800);
     expect(CHAPTER_MS).toBe(1600);
     expect(CHAPTER_MS).toBeLessThan(FLIGHT_MS);
+    // On a phone every leg is slower still (2000ms): the deep zoom
+    // on a narrow portrait crop is heavier on the GPU, so a slower
+    // leg keeps the flight smooth.
+    expect(FLIGHT_MS_MOBILE).toBe(2000);
+    expect(CHAPTER_MS_MOBILE).toBe(2000);
+    expect(FLIGHT_MS_MOBILE).toBeGreaterThan(FLIGHT_MS);
+    expect(CHAPTER_MS_MOBILE).toBeGreaterThan(CHAPTER_MS);
+  });
+
+  it('on a phone the flight is gentler: a shallower peak and longer legs', () => {
+    // On a portrait phone the landscape photo is cropped to a
+    // narrow vertical slice, so a deep zoom is both more intense
+    // (the visible slice narrows fast) and heavier on the GPU (a
+    // large bitmap scaled in real time) — the user still reported
+    // the 'Step inside.' leg as chaotic ('vẫn loạn nguyên, chưa
+    // fix bất kể gì') after the desktop chapter leg was fixed and
+    // verified smooth. On a phone the flight peaks lower and lasts
+    // longer; desktop is unchanged.
+    expect(legMsFor(2, true)).toBe(CHAPTER_MS_MOBILE);
+    expect(legMsFor(4, true)).toBe(CHAPTER_MS_MOBILE);
+    expect(legMsFor(3, true)).toBe(FLIGHT_MS_MOBILE);
+    expect(legMsFor(1, true)).toBe(FLIGHT_MS_MOBILE);
+    expect(CHAPTER_MS_MOBILE).toBeGreaterThan(CHAPTER_MS);
+    expect(FLIGHT_MS_MOBILE).toBeGreaterThan(FLIGHT_MS);
+    // Desktop is unchanged.
+    expect(legMsFor(2)).toBe(CHAPTER_MS);
+    expect(legMsFor(3)).toBe(FLIGHT_MS);
+    // The forward peak drops from 2.2x to 1.5x on a phone...
+    const mobFwd = droneScaleKeyframes('forward', false, true);
+    expect(mobFwd.values).toEqual([1, DRONE_PEAK_MOBILE, 1]);
+    expect(mobFwd.times).toEqual([0, CUT_AT, 1]);
+    expect(DRONE_PEAK_MOBILE).toBeLessThan(DRONE_PEAK_DESKTOP);
+    // ...and the back peak from 1.6x to 1.3x.
+    const mobBack = droneScaleKeyframes('back', false, true);
+    expect(mobBack.values).toEqual([1, DRONE_PEAK_BACK_MOBILE, 1]);
+    expect(mobBack.times).toEqual([0, CUT_AT, 1]);
+    expect(DRONE_PEAK_BACK_MOBILE).toBeLessThan(DRONE_PEAK_BACK);
+    // Back stays shallower than forward, on both.
+    expect(DRONE_PEAK_BACK_MOBILE).toBeLessThan(DRONE_PEAK_MOBILE);
+    expect(DRONE_PEAK_BACK).toBeLessThan(DRONE_PEAK_DESKTOP);
+    // A same-photo leg is the same gentle drift on both.
+    expect(droneScaleKeyframes('forward', true, true)).toEqual(
+      droneScaleKeyframes('forward', true, false),
+    );
   });
 
   it('a chapter leg reveals gently and its line comes in after the pass-through', () => {
@@ -390,7 +445,13 @@ describe('drone fly-in', () => {
     // dark stage shows at the edges — a flicker. The drone flies
     // in (up to the peak) and reveals (back to 1); it never goes
     // below 1.
-    for (const s of [DRONE_PEAK_DESKTOP, DRONE_PEAK_MOBILE, DRONE_PEAK_BACK, ZOOM_SAME_PHOTO]) {
+    for (const s of [
+      DRONE_PEAK_DESKTOP,
+      DRONE_PEAK_MOBILE,
+      DRONE_PEAK_BACK,
+      DRONE_PEAK_BACK_MOBILE,
+      ZOOM_SAME_PHOTO,
+    ]) {
       expect(s).toBeGreaterThanOrEqual(1);
     }
     // And the keyframes themselves never dip below 1 anywhere.
@@ -398,6 +459,7 @@ describe('drone fly-in', () => {
       droneScaleKeyframes('forward', false, false),
       droneScaleKeyframes('forward', false, true),
       droneScaleKeyframes('back', false, false),
+      droneScaleKeyframes('back', false, true),
       droneScaleKeyframes('forward', true, false),
     ]) {
       for (let i = 0; i <= 100; i++) {
