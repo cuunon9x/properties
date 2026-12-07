@@ -41,6 +41,15 @@
 // text, not a photo — with a no-dip crossfade, so the text never
 // dims the frame. There is no blur filter anywhere, so the flight
 // stays crisp.
+//
+// On a phone (max-width: 900px) the flight is gentler: a
+// shallower peak (1.5x forward, 1.3x back) and slower legs
+// (2000ms). On a portrait phone the landscape photo is cropped
+// to a narrow vertical slice, so a deep zoom is both more intense
+// and heavier on the GPU — dropped frames that read as chaos on
+// the user's iPhone. Desktop keeps the deep 2.2x / 1.6x peaks and
+// the 1800ms / 1600ms legs. See FLIGHT_MS_MOBILE,
+// CHAPTER_MS_MOBILE, DRONE_PEAK_MOBILE, DRONE_PEAK_BACK_MOBILE.
 
 import { useCallback, useEffect, useMemo, useReducer, useState } from 'react';
 import { SCENES, sceneById } from '../data/scenes';
@@ -96,6 +105,19 @@ export const FLIGHT_MS = 1800;
  * a destination).
  */
 export const CHAPTER_MS = 1600;
+/**
+ * On a phone the legs are slower still: 2000ms for every leg.
+ * On a portrait phone the 1920×1280 landscape photo is cropped
+ * to a narrow vertical slice, so a deep zoom is both more intense
+ * (the visible slice narrows fast) and heavier on the GPU (a large
+ * bitmap scaled in real time), and the user still reported the
+ * 'Step inside.' leg as chaotic ('vẫn loạn nguyên, chưa fix bất
+ * kể gì') after the desktop chapter leg was fixed and verified.
+ * A slower leg gives each frame more time and makes the whole
+ * move read as unhurried, not as a flick. Desktop is unchanged.
+ */
+export const FLIGHT_MS_MOBILE = 2000;
+export const CHAPTER_MS_MOBILE = 2000;
 
 /** The -VERSE flight ease: fast out, long soft settle. Kept for
     the reserve panel and copy; the PHOTO uses the drone eases. */
@@ -155,13 +177,24 @@ export const DRONE_DRIFT_EASE: [number, number, number, number] = [0.65, 0, 0.35
  * there is a help, not a flaw.
  */
 export const DRONE_PEAK_DESKTOP = 2.2;
-/** Slightly shallower on a phone, so the peak stays recognisable
-    detail rather than an unrecognisable smear. */
-export const DRONE_PEAK_MOBILE = 2.0;
+/**
+ * Much shallower on a phone: 1.5x. On a portrait phone the
+ * landscape photo is cropped to a narrow vertical slice, so a
+ * 2.0x zoom both narrows the visible slice to a sliver (the room
+ * reads as an unrecognisable smear at the peak) and costs the
+ * GPU far more per frame (a large bitmap scaled in real time) —
+ * dropped frames that read as chaos ('loạn') on the user's
+ * iPhone. At 1.5x the peak stays recognisable detail and the
+ * per-frame cost stays low, so the flight stays smooth.
+ */
+export const DRONE_PEAK_MOBILE = 1.5;
 /** Back flights are a shallower pass-through: the drone ducks
     back through the doorway it entered, rather than plunging
     deep again. */
 export const DRONE_PEAK_BACK = 1.6;
+/** Shallower still on a phone, for the same reason as the
+    forward mobile peak: 1.3x. */
+export const DRONE_PEAK_BACK_MOBILE = 1.3;
 
 /**
  * The pass-through point: the fraction of the leg at which the
@@ -259,7 +292,13 @@ export function droneScaleKeyframes(
     return { values: [1, ZOOM_SAME_PHOTO], times: [0, 1], eases: [DRONE_DRIFT_EASE] };
   }
   const peak =
-    direction === 'back' ? DRONE_PEAK_BACK : mobile ? DRONE_PEAK_MOBILE : DRONE_PEAK_DESKTOP;
+    direction === 'back'
+      ? mobile
+        ? DRONE_PEAK_BACK_MOBILE
+        : DRONE_PEAK_BACK
+      : mobile
+        ? DRONE_PEAK_MOBILE
+        : DRONE_PEAK_DESKTOP;
   return {
     values: [1, peak, 1],
     times: [0, CUT_AT, 1],
@@ -307,9 +346,15 @@ export function stopSceneForId(id: string): number | null {
   return isStop(index) ? index : null;
 }
 
-/** How long one leg of a flight into `sceneIndex` lasts. */
-export function legMsFor(sceneIndex: number): number {
-  return isChapterScene(sceneIndex) ? CHAPTER_MS : FLIGHT_MS;
+/** How long one leg of a flight into `sceneIndex` lasts. On a
+    phone every leg is slower (FLIGHT_MS_MOBILE / CHAPTER_MS_MOBILE):
+    the deep zoom on a narrow portrait crop is heavier on the GPU,
+    so a slower leg keeps the flight smooth. Desktop is unchanged. */
+export function legMsFor(sceneIndex: number, mobile = false): number {
+  if (isChapterScene(sceneIndex)) {
+    return mobile ? CHAPTER_MS_MOBILE : CHAPTER_MS;
+  }
+  return mobile ? FLIGHT_MS_MOBILE : FLIGHT_MS;
 }
 
 export interface FlightPlan {
@@ -516,7 +561,10 @@ export function useFlight(): FlightController {
   const flying = state.flight !== null;
   const incoming = state.flight ? state.flight.shots[state.flight.legIndex] : state.current;
   const direction = state.flight?.direction ?? 'forward';
-  const legMs = state.flight ? legMsFor(incoming) : 0;
+  /** On a phone the leg is slower (see legMsFor): the deep zoom
+      on a narrow portrait crop is heavier on the GPU, so a slower
+      leg keeps the flight smooth. Desktop is unchanged. */
+  const legMs = state.flight ? legMsFor(incoming, mobile) : 0;
   /** Whether this leg shows the same photo as the one being left
       (chapter → its room). Stable for the whole leg: it depends
       on `incoming` and `outgoing`, never on `photo` (which flips
