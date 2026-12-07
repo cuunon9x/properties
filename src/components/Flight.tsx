@@ -240,22 +240,32 @@ const UNIQUE_PHOTOS: string[] = [...new Set(SCENES.map((s) => s.img))];
  * dropped frames on the user's iPhone, which read as chaos
  * ('loạn y nguyên') on every previous version.
  *
- * The hand-off is a DRONE fly-in, pass through, reveal:
- *   - FLY IN: the photo zooms in (scale 1 → 1.5), as if the drone
- *     is flying toward and into the building.
+ * The hand-off is a 3D DRONE fly-in, pass through, reveal — a
+ * REAL 3D move, not a 2D zoom (2026-12-07). The user said it
+ * plainly: 'Vẫn loạn, ko biết làm kiểu 3d drone à' — every
+ * version so far only scaled a flat photo, which never feels
+ * like a camera flying through space. Now the stage carries a
+ * CSS perspective (1000px, see index.css) and the photo flies on
+ * translateZ + scale + rotateX at once:
+ *   - FLY IN: the camera pulls back to a far, slightly
+ *     nose-down pose (z -600, scale 1.5, rotateX 6°), then dives
+ *     to the peak (z 0, scale 1.5, level) — as if the drone is
+ *     flying toward and into the building. The growth comes from
+ *     the perspective (the camera moving forward), not the scale.
  *   - PASS THROUGH: at the peak (the leg's midpoint) the next
  *     room DISSOLVES in over the current one (~280ms): a second
- *     photo layer fades in while both keep zooming, then the base
- *     photo flips to the new room and the dissolve layer unmounts.
- *     At 1.5x the image is still recognisable, so the dissolve —
- *     not the zoom depth — is what makes the content change
- *     smooth. Outside the dissolve window there is a single
- *     photo, so no double-exposure can linger — and the dissolve
- *     is short on purpose, never the long crossfade that flickered.
- *   - REVEAL: the next room's photo starts at the same peak zoom
- *     and zooms OUT to scale 1, revealing the full room — as if
- *     the drone has entered and the camera settles to show the
- *     whole living room / suite.
+ *     photo layer fades in while both keep the same 3D pose,
+ *     then the base photo flips to the new room and the dissolve
+ *     layer unmounts. At 1.5x the image is still recognisable, so
+ *     the dissolve — not the zoom depth — is what makes the
+ *     content change smooth. Outside the dissolve window there is
+ *     a single photo, so no double-exposure can linger — and the
+ *     dissolve is short on purpose, never the long crossfade that
+ *     flickered.
+ *   - REVEAL: the next room's photo pulls back to its rest hover
+ *     (z 0 → -150, scale 1.5 → 1, level), revealing the full
+ *     room — as if the drone has entered and the camera settles
+ *     to show the whole living room / suite.
  *
  * WHY THIS REWRITE: the previous version drove the zoom with
  * `useAnimationControls` (a Phase 1 `start()` and a Phase 2
@@ -283,12 +293,13 @@ const UNIQUE_PHOTOS: string[] = [...new Set(SCENES.map((s) => s.img))];
  * unmasked hard cut.)
  *
  * The photo element is STABLE (no `key` — it never remounts), so
- * the zoom is never reset by a re-render. The source flips (the
- * `cut` action) only change the <img> src, which cannot restart
- * or disturb the scale animation. The dissolve layer is a second
- * photo element, but it shares the same scale motion value, so it
- * zooms identically to the base. The dissolve layer's opacity is
- * bound to its own motion value, driven by the same sequence.
+ * the 3D pose is never reset by a re-render. The source flips
+ * (the `cut` action) only change the <img> src, which cannot
+ * restart or disturb the 3D animation. The dissolve layer is a
+ * second photo element, but it shares the same z / scale /
+ * rotateX motion values, so it flies identically to the base.
+ * The dissolve layer's opacity is bound to its own motion value,
+ * driven by the same sequence.
  *
  * The midpoint dissolve is gated on the incoming photo being
  * decoded (see lib/flight.ts): it never starts while the photo is
@@ -300,8 +311,19 @@ const UNIQUE_PHOTOS: string[] = [...new Set(SCENES.map((s) => s.img))];
  * cannot flash a tap highlight (see index.css).
  */
 export default function Flight({ controller }: { controller: FlightController }) {
-  const { current, incoming, outgoing, flying, legMs, photo, dissolve, scaleMV, dissolveMV } =
-    controller;
+  const {
+    current,
+    incoming,
+    outgoing,
+    flying,
+    legMs,
+    photo,
+    dissolve,
+    scaleMV,
+    zMV,
+    rxMV,
+    dissolveMV,
+  } = controller;
 
   const layers = SCENES.map((_scene, index) => {
     let mode: LayerMode = 'idle';
@@ -316,12 +338,15 @@ export default function Flight({ controller }: { controller: FlightController })
 
   // The single visible photo. Its source is driven by the state
   // machine's `photo` field (flipped by the cut at the midpoint of
-  // the leg). Its scale is driven by the flight sequence in
-  // lib/flight.ts: standalone `animate()` calls on `scaleMV`,
-  // awaited phase by phase — no animation controls, no effect
-  // restarting the zoom. The element binds the motion value in
-  // its style, so the scale updates as the sequence runs, and the
-  // source flip cannot restart or cancel it.
+  // the leg). Its 3D pose is driven by the flight sequence in
+  // lib/flight.ts: standalone `animate()` calls on `zMV`,
+  // `scaleMV` and `rxMV`, awaited phase by phase — no animation
+  // controls, no effect restarting the move. The element binds the
+  // three motion values in its style (`z` = translateZ, under the
+  // stage's perspective, so the camera moves forward through
+  // space; `rotateX` = camera pitch), so the pose updates as the
+  // sequence runs, and the source flip cannot restart or cancel
+  // it. The perspective lives on `.flight` (see index.css).
   const photoSrc = asset(SCENES[photo].img);
 
   // Decode every room photo up front, so a click never waits on a
@@ -362,7 +387,7 @@ export default function Flight({ controller }: { controller: FlightController })
           all times. */}
       <motion.div
         className="photo"
-        style={{ scale: scaleMV, willChange: 'transform' }}
+        style={{ scale: scaleMV, z: zMV, rotateX: rxMV, willChange: 'transform' }}
         aria-hidden="true"
       >
         <img className="photo-img" src={photoSrc} alt="" />
@@ -370,22 +395,28 @@ export default function Flight({ controller }: { controller: FlightController })
 
       {/* The dissolve layer — the incoming room fading in over the
           base photo at the pass-through. Mounted only while the
-          dissolve runs (~280ms). It shares the base photo's scale
-          motion value, so both photos zoom identically, and its
-          opacity is bound to `dissolveMV`, which the flight
-          sequence animates 0 → 1 (it starts at 0, so the layer
-          mounts invisible — `initial` is belt and braces). It
-          paints above the base because it comes later in the DOM
-          (both z-index 0), and below the overlay layers (z-index
-          1/3). When the dissolve completes the base flips to this
-          same shot and this layer unmounts — no visual change,
-          because the base then shows the same image at the same
-          scale. */}
+          dissolve runs (~280ms). It shares the base photo's 3D
+          pose (same zMV / scaleMV / rxMV), so both photos fly
+          identically, and its opacity is bound to `dissolveMV`,
+          which the flight sequence animates 0 → 1 (it starts at
+          0, so the layer mounts invisible — `initial` is belt and
+          braces). It paints above the base because it comes later
+          in the DOM (both z-index 0), and below the overlay layers
+          (z-index 1/3). When the dissolve completes the base flips
+          to this same shot and this layer unmounts — no visual
+          change, because the base then shows the same image at the
+          same 3D pose. */}
       {dissolve !== null && (
         <motion.div
           className="photo photo-dissolve"
           initial={{ opacity: 0 }}
-          style={{ scale: scaleMV, opacity: dissolveMV, willChange: 'transform, opacity' }}
+          style={{
+            scale: scaleMV,
+            z: zMV,
+            rotateX: rxMV,
+            opacity: dissolveMV,
+            willChange: 'transform, opacity',
+          }}
           aria-hidden="true"
         >
           <img className="photo-img" src={asset(SCENES[dissolve].img)} alt="" />
