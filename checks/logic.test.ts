@@ -14,7 +14,9 @@ import {
   sceneById,
 } from '../src/data/scenes';
 import {
+  CHAPTER_COPY_AT,
   CHAPTER_MS,
+  CHAPTER_OUT_EASE,
   CUT_AT,
   DRONE_DRIFT_EASE,
   DRONE_IN_EASE,
@@ -277,9 +279,44 @@ describe('drone fly-in', () => {
 
   it('the flight is unhurried', () => {
     // A slightly longer flight (~1.8s) so the drone has time to
-    // fly in deep and reveal the room, not snap. Chapters stay shorter.
+    // fly in deep and reveal the room, not snap. Chapters are
+    // shorter than room legs, but NOT short: the chapter leg is
+    // 1600ms, so the deep zoom + swap + reveal read as a slow
+    // drone move. The old 1000ms squeezed the fly-in and the
+    // reveal into 500ms halves, which read as chaos ('loạn xạ lúc
+    // vào step') on the user's phone, and the cloud verification
+    // could never catch a frame above 1.5x on the pool → living
+    // chapter leg.
     expect(FLIGHT_MS).toBe(1800);
+    expect(CHAPTER_MS).toBe(1600);
     expect(CHAPTER_MS).toBeLessThan(FLIGHT_MS);
+  });
+
+  it('a chapter leg reveals gently and its line comes in after the pass-through', () => {
+    // A chapter leg ('Step inside.', 'Further in.') reveals with
+    // the gentle CHAPTER_OUT_EASE, not the strong DRONE_OUT_EASE:
+    // the strong ease collapses most of the zoom-out into the
+    // first ~150ms after the cut, so the room snaps nearly to full
+    // frame even when the zoom ran. The chapter reveal spreads the
+    // zoom-out evenly over the whole reveal, so the room opens
+    // over ~400ms. And the chapter line fades in AFTER the
+    // pass-through (CHAPTER_COPY_AT > CUT_AT), so the text fade
+    // never competes with the photo zoom and the swap at the same
+    // instant.
+    const chapter = droneScaleKeyframes('forward', false, false, true);
+    expect(chapter.values).toEqual([1, DRONE_PEAK_DESKTOP, 1]);
+    expect(chapter.eases).toEqual([DRONE_IN_EASE, CHAPTER_OUT_EASE]);
+    expect(CHAPTER_OUT_EASE).not.toEqual(DRONE_OUT_EASE);
+    // A gentle symmetric ease-in-out: slow at both ends, so the
+    // reveal neither plunges at the start nor snaps at the end.
+    const [x1, y1, x2, y2] = CHAPTER_OUT_EASE;
+    expect(y1).toBe(0);
+    expect(y2).toBe(1);
+    expect(x1 + x2).toBeCloseTo(1, 10);
+    // A room leg still uses the strong reveal ease.
+    const room = droneScaleKeyframes('forward', false, false, false);
+    expect(room.eases).toEqual([DRONE_IN_EASE, DRONE_OUT_EASE]);
+    expect(CHAPTER_COPY_AT).toBeGreaterThan(CUT_AT);
   });
 
   it('the photo follows the journey (flips at the pass-through, set on leg completion)', () => {

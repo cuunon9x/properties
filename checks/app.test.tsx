@@ -260,9 +260,11 @@ describe('SARAB app', () => {
     await waitLeg(FLIGHT_MS); // living
     expect(landedScenes(container)).toEqual(['living']);
     click(); // "Further in." — leg 0: living → hallway
-    await advanceMs(400); // mid fly-in of the 1000ms chapter leg
+    // 700ms into the 1600ms chapter leg (fly-in is 800ms): the
+    // zoom is near its deep peak, well above 1.5.
+    await advanceMs(700);
     expect(scaleOf(photo())).toBeGreaterThan(1.5);
-    await waitLeg(CHAPTER_MS - 400);
+    await waitLeg(CHAPTER_MS - 700);
     expect(photoImg().getAttribute('src')).toContain('hallway.webp');
     // Leg 1: hallway → suite. Mid fly-in of the 1800ms room leg
     // the zoom is deep again — it restarted at the leg boundary,
@@ -272,6 +274,46 @@ describe('SARAB app', () => {
     await waitLeg(FLIGHT_MS - 800);
     expect(landedScenes(container)).toEqual(['suites']);
     expect(photoImg().getAttribute('src')).toContain('master-suite.webp');
+  });
+
+  it('the pool → living chapter leg flies in deep — the Step inside. pass-through is slow and smooth', async () => {
+    // The pool → living 'Step inside.' chapter leg was the chaotic
+    // one on the user's phone ('loạn xạ lúc vào step'): the old
+    // 1000ms chapter leg squeezed the deep zoom (1 → 2.2) and the
+    // reveal (2.2 → 1) into 500ms halves — a rapid flick — and the
+    // cloud verification could never catch a frame above 1.5x on
+    // this leg despite 9 sampling attempts. The chapter leg is now
+    // 1600ms with a gentle reveal ease, so the fly-in and the
+    // reveal each have 800ms and read as a slow drone move. This
+    // test proves the zoom reaches deep on THIS leg (not just on
+    // the room legs).
+    vi.useFakeTimers();
+    const { container } = render(<App />);
+    const stage = container.querySelector('#flight') as HTMLElement;
+    const photo = () => container.querySelector('#flight .photo') as HTMLElement;
+    const photoImg = () =>
+      container.querySelector('#flight .photo > .photo-img') as HTMLImageElement;
+    const scaleOf = (el: HTMLElement): number => {
+      const m = /scale\(([\d.]+)\)/.exec(el.style.transform);
+      return m ? parseFloat(m[1]) : 1;
+    };
+    const click = () => fireEvent.click(stage);
+    click();
+    await waitLeg(FLIGHT_MS); // pool
+    expect(landedScenes(container)).toEqual(['pool']);
+    click(); // "Step inside." — leg 0: pool → living-room (chapter)
+    // 700ms into the 1600ms chapter leg (fly-in is 800ms): the
+    // zoom is near its deep peak, well above 1.5.
+    await advanceMs(700);
+    expect(scaleOf(photo())).toBeGreaterThan(1.5);
+    // The leg completes: the photo flipped to the living room at
+    // the pass-through (the cut), and the room leg settles onto it.
+    await waitLeg(CHAPTER_MS - 700);
+    expect(photoImg().getAttribute('src')).toContain('living-room.webp');
+    await waitLeg(FLIGHT_MS);
+    expect(landedScenes(container)).toEqual(['living']);
+    expect(photoImg().getAttribute('src')).toContain('living-room.webp');
+    expect(screen.getByText('The Living Room')).toBeTruthy();
   });
 
   it('the midpoint swap waits for the incoming photo to decode — no black frame', async () => {
