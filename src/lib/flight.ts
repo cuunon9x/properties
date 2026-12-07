@@ -83,8 +83,19 @@ export function decodePhoto(url: string): Promise<void> {
 /** One timed drone flight into a room. Slightly longer than the
     old 1600ms, for a cinematic drone feel. */
 export const FLIGHT_MS = 1800;
-/** A chapter beat is shorter — it is a pass-through, not a room. */
-export const CHAPTER_MS = 1000;
+/**
+ * A chapter beat ('Step inside.', 'Further in.') is a
+ * pass-through leg, not a room — but it is NOT short. It used to
+ * be 1000ms, which squeezed the deep zoom (1 → 2.2) and the
+ * reveal (2.2 → 1) into 500ms halves: a rapid flick that read as
+ * chaos ('loạn xạ lúc vào step') on the user's phone, and the
+ * cloud verification could never catch a frame above 1.5x on the
+ * pool → living chapter leg. At 1600ms the fly-in and the reveal
+ * each have 800ms, so the drone move reads as slow and smooth.
+ * It stays shorter than a room leg (a chapter is a doorway, not
+ * a destination).
+ */
+export const CHAPTER_MS = 1600;
 
 /** The -VERSE flight ease: fast out, long soft settle. Kept for
     the reserve panel and copy; the PHOTO uses the drone eases. */
@@ -103,6 +114,31 @@ export const DRONE_IN_EASE: [number, number, number, number] = [0.42, 0, 1, 1];
  * revealed gently.
  */
 export const DRONE_OUT_EASE: [number, number, number, number] = [0.19, 1, 0.22, 1];
+
+/**
+ * The chapter reveal ease: a gentle symmetric ease-in-out for
+ * the zoom-out on a chapter leg ('Step inside.', 'Further in.').
+ * The room-leg reveal ease above is a strong ease-out that
+ * collapses most of the zoom-out into the first ~150ms after the
+ * cut — on a phone the room snaps nearly to full frame, which
+ * reads as a cut even when the zoom ran. The chapter reveal
+ * spreads the zoom-out evenly over the whole reveal, so the room
+ * opens over ~400ms and reads as a slow drone settle, not a snap.
+ */
+export const CHAPTER_OUT_EASE: [number, number, number, number] = [0.65, 0, 0.35, 1];
+
+/**
+ * The chapter line ('Step inside.', 'Further in.') fades in this
+ * far into its leg (fraction 0–1). It must start AFTER the
+ * pass-through (CUT_AT), so the text fade never competes with the
+ * photo zoom and the swap for the frame budget at the same
+ * instant — the photo animation has the frame to itself during
+ * the fly-in and the swap, and the line appears during the
+ * reveal, not at the cut. (The old 0.55 started 50ms after the
+ * swap on a 1000ms leg — essentially at the same instant — which
+ * read as chaos on a phone.)
+ */
+export const CHAPTER_COPY_AT = 0.65;
 
 /**
  * The same-photo drift ease: a gentle symmetric ease-in-out for
@@ -207,12 +243,17 @@ export interface DroneScale {
  * reveals by zooming out (peak → 1); the swap happens at
  * CUT_AT, exactly where the scale peaks. A same-photo leg
  * (chapter → its room) only drifts — the photo is already the
- * right one, so there is no fly-in and no swap.
+ * right one, so there is no fly-in and no swap. A chapter leg
+ * ('Step inside.', 'Further in.') reveals with the gentle
+ * CHAPTER_OUT_EASE instead of the strong DRONE_OUT_EASE, so the
+ * room opens gradually over the whole reveal instead of snapping
+ * to full frame in the first ~150ms after the cut.
  */
 export function droneScaleKeyframes(
   direction: 'forward' | 'back',
   samePhoto: boolean,
   mobile: boolean,
+  chapter = false,
 ): DroneScale {
   if (samePhoto) {
     return { values: [1, ZOOM_SAME_PHOTO], times: [0, 1], eases: [DRONE_DRIFT_EASE] };
@@ -222,7 +263,7 @@ export function droneScaleKeyframes(
   return {
     values: [1, peak, 1],
     times: [0, CUT_AT, 1],
-    eases: [DRONE_IN_EASE, DRONE_OUT_EASE],
+    eases: [DRONE_IN_EASE, chapter ? CHAPTER_OUT_EASE : DRONE_OUT_EASE],
   };
 }
 
@@ -484,10 +525,14 @@ export function useFlight(): FlightController {
     flying && state.outgoing !== null && SCENES[incoming].img === SCENES[state.outgoing].img;
   /** The drone's scale keyframes for this leg. Memoised on the
       leg — never on the photo — so the re-render that flips the
-      source at the peak cannot restart the zoom. */
+      source at the peak cannot restart the zoom. A chapter leg
+      reveals with the gentle CHAPTER_OUT_EASE (see
+      droneScaleKeyframes), so `incoming` is a dependency: the
+      keyframes change when the leg changes from a chapter to a
+      room even when direction/samePhoto do not. */
   const scaleKeyframes = useMemo(
-    () => droneScaleKeyframes(direction, samePhoto, mobile),
-    [direction, samePhoto, mobile],
+    () => droneScaleKeyframes(direction, samePhoto, mobile, isChapterScene(incoming)),
+    [direction, samePhoto, mobile, incoming],
   );
 
   // The leg driver: one async sequence per leg — wait for the
