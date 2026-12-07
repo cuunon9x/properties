@@ -1,10 +1,11 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import { motion, type Transition } from 'motion/react';
 import { asset } from '../lib/assets';
 import {
   CHAPTER_COPY_AT,
   decodePhoto,
   FLIGHT_EASE,
+  LEG_VIDEOS,
   OPACITY_INCOMING,
   OPACITY_OUTGOING,
   type FlightController,
@@ -28,16 +29,18 @@ interface LayerProps {
 }
 
 /**
- * One room's OVERLAY: scrim + copy. The photo is NOT here — the
- * stage holds a single photo element (see Flight). This layer only
- * dissolves the tint and the text, so it can never show a second
- * photo or blend two photos.
+ * One room's OVERLAY: scrim + copy. The photo and the video are NOT
+ * here — the stage holds a single static photo and, during a flight,
+ * the leg's video clip on top of it. This layer only dissolves the
+ * tint and the text, so it can never show a second photo or blend
+ * two photos.
  *
  * Overlay hand-off: a no-dip crossfade on every leg — the incoming
  * overlay is fully opaque before the outgoing leaves, so the frame
- * never dims. The overlay sits above the photo (z-index 3 for the
- * incoming/landed layer, so the new text is legible over the new
- * room; the outgoing overlay sits at z-index 1).
+ * never dims. The overlay sits above the photo and the video
+ * (z-index 3 for the incoming/landed layer, so the new text is
+ * legible over the new room; the outgoing overlay sits at
+ * z-index 1).
  */
 function FlightLayer({ scene, mode, legMs, onNavigate }: LayerProps) {
   const isChapter = scene.kind === 'chapter';
@@ -65,15 +68,13 @@ function FlightLayer({ scene, mode, legMs, onNavigate }: LayerProps) {
             ease: mode === 'incoming' ? 'easeOut' : 'easeIn',
           };
 
-  // Copy: the room's headline rises in late, after the
-  // pass-through, as the reveal settles. A chapter line is the
-  // focus, but it fades in AFTER the pass-through
-  // (CHAPTER_COPY_AT, well past CUT_AT) — never at the swap
-  // instant — so the text fade does not compete with the photo
-  // zoom and the swap for the frame budget; the photo animation
-  // has the frame to itself during the fly-in and the swap, and
-  // the line appears during the reveal. Outgoing copy gets out of
-  // the way fast. Idle copy stays hidden, so it is not already
+  // Copy: the room's headline rises in late, after the video's
+  // crossfade, as the destination is revealed. A chapter line is
+  // the focus, but it fades in AFTER the video's crossfade
+  // (CHAPTER_COPY_AT, 0.65 of the 3.0s clip — the crossfade runs
+  // 1.5–2.0s) — never at the start of the clip — so the text fade
+  // does not compete with the room change. Outgoing copy gets out
+  // of the way fast. Idle copy stays hidden, so it is not already
   // visible when the layer fades in.
   const copyInitial = { opacity: 0, y: isChapter ? 20 : 28 };
   const copyAnimate =
@@ -120,9 +121,10 @@ function FlightLayer({ scene, mode, legMs, onNavigate }: LayerProps) {
       animate={{ opacity: layerOpacity }}
       transition={layerTransition}
       style={{
-        // The overlays sit above the single photo (z-index 0):
-        // the outgoing overlay at 1, the incoming/landed overlay
-        // at 3, so the new text stays legible over the new room.
+        // The overlays sit above the photo and the video (z-index
+        // 0): the outgoing overlay at 1, the incoming/landed
+        // overlay at 3, so the new text stays legible over the new
+        // room.
         zIndex: mode === 'outgoing' ? 1 : mode === 'idle' ? 0 : 3,
         visibility: mode === 'idle' ? 'hidden' : 'visible',
       }}
@@ -226,104 +228,49 @@ function FlightLayer({ scene, mode, legMs, onNavigate }: LayerProps) {
 const UNIQUE_PHOTOS: string[] = [...new Set(SCENES.map((s) => s.img))];
 
 /**
- * The locked, click-driven camera flight — rewritten from scratch
- * a second time (2026-12-07). One fixed full-screen stage, no
- * scrolling: clicking the stage (or a key) flies the camera into
- * the next room like a DRONE. Chapter lines are pass-through beats
- * inside the flight into a room, and the reserve panel is the
+ * The locked, click-driven camera flight — now a VIDEO flight
+ * (2026-12-07). One fixed full-screen stage, no scrolling:
+ * clicking the stage (or a key) flies the camera into the next
+ * room like a DRONE. Chapter lines are pass-through beats shown
+ * during the flight into a room, and the reserve panel is the
  * final stop.
  *
- * One flight, one speed, one peak: every leg is 1600ms, every
- * photo-change leg flies in to 1.5x and reveals back to 1. The
- * photos are 1200×800 (~80–125KB), so the per-frame GPU cost
- * stays low on a phone — the old 1920×1280 (~500KB) bitmaps
- * dropped frames on the user's iPhone, which read as chaos
- * ('loạn y nguyên') on every previous version.
+ * WHY VIDEO: every transform-based version failed on the user's
+ * iPhone — 2D zoom, dissolve, light images, direct animate(),
+ * hallway removal, and a real 3D perspective flight all read as
+ * 'loạn xạ' / 'tệ hại' there, while rendering correctly on
+ * desktop. Moving a flat photo with a realtime transform asks the
+ * phone GPU to re-sample a large bitmap every frame, and on this
+ * iPhone that stutters and jumps. A pre-rendered video is decoded
+ * by hardware and composited as a stream — the motion is baked
+ * into the frames, so playback is smooth by construction. There
+ * is NO realtime transform on a photo anywhere in this version:
+ * the base photo is a static <img>, and the motion is entirely
+ * inside the video clip.
  *
- * The hand-off is a 3D DRONE fly-in, pass through, reveal — a
- * REAL 3D move, not a 2D zoom (2026-12-07). The user said it
- * plainly: 'Vẫn loạn, ko biết làm kiểu 3d drone à' — every
- * version so far only scaled a flat photo, which never feels
- * like a camera flying through space. Now the stage carries a
- * CSS perspective (1000px, see index.css) and the photo flies on
- * translateZ + scale + rotateX at once:
- *   - FLY IN: the camera pulls back to a far, slightly
- *     nose-down pose (z -600, scale 1.5, rotateX 6°), then dives
- *     to the peak (z 0, scale 1.5, level) — as if the drone is
- *     flying toward and into the building. The growth comes from
- *     the perspective (the camera moving forward), not the scale.
- *   - PASS THROUGH: at the peak (the leg's midpoint) the next
- *     room DISSOLVES in over the current one (~280ms): a second
- *     photo layer fades in while both keep the same 3D pose,
- *     then the base photo flips to the new room and the dissolve
- *     layer unmounts. At 1.5x the image is still recognisable, so
- *     the dissolve — not the zoom depth — is what makes the
- *     content change smooth. Outside the dissolve window there is
- *     a single photo, so no double-exposure can linger — and the
- *     dissolve is short on purpose, never the long crossfade that
- *     flickered.
- *   - REVEAL: the next room's photo pulls back to its rest hover
- *     (z 0 → -150, scale 1.5 → 1, level), revealing the full
- *     room — as if the drone has entered and the camera settles
- *     to show the whole living room / suite.
+ * HOW A LEG RUNS: one click runs one self-contained async
+ * sequence (see `runPlan` in lib/flight.ts). It dispatches `start`
+ * — the destination still flips in underneath and the leg's clip
+ * mounts and plays on top — waits the clip's full 3.0s, then
+ * dispatches `land` and the clip unmounts, revealing the still.
+ * The clip's last frame IS the destination photo at rest, so the
+ * reveal has no visible jump. The timer is the source of truth,
+ * not the video's `ended` event: if a clip is slow to buffer or
+ * fails, the flight still lands on time and the still is already
+ * there. Back and nav jumps have no clip (the clips are
+ * forward-only) and crossfade to the destination still over
+ * 400ms instead.
  *
- * WHY THIS REWRITE: the previous version drove the zoom with
- * `useAnimationControls` (a Phase 1 `start()` and a Phase 2
- * `start()` fired by React effects) plus a separate async leg
- * driver (another effect) that dispatched dissolve / cut /
- * completeLeg on timers. The two halves communicated only through
- * React state, so after the first leg the controls or the driver
- * could be left in a state where the next leg never started
- * properly — and on the user's iPhone that is exactly what
- * happened: 'click lần 1 ổn click lần 2-3 fail' (click 1 flies,
- * clicks 2–3 fail). This version has ONE mechanism instead of
- * two: the flight is a single self-contained async sequence, run
- * directly by the click handler (see `runPlan` in lib/flight.ts).
- * It calls Motion's standalone `animate()` fresh for every phase
- * and awaits each one — fly in → decode-gated dissolve (+ reveal
- * starting) → cut → reveal → complete leg — so every leg runs to
- * completion and the next leg starts from a clean state. There is
- * no controls object and no driver effect left to get stuck.
- * Each `animate()` passes a SINGLE ease (never a nested ease
- * array) and starts from the LIVE scale, exactly like the -VERSE
- * flights, which provably render in a real browser. (The zoom was
- * once declarative keyframes on a remounting element with a
- * nested ease array, and real Chrome's WAAPI path never applied
- * it — the photo was never caught above 1.2x, so the swap was an
- * unmasked hard cut.)
- *
- * The photo element is STABLE (no `key` — it never remounts), so
- * the 3D pose is never reset by a re-render. The source flips
- * (the `cut` action) only change the <img> src, which cannot
- * restart or disturb the 3D animation. The dissolve layer is a
- * second photo element, but it shares the same z / scale /
- * rotateX motion values, so it flies identically to the base.
- * The dissolve layer's opacity is bound to its own motion value,
- * driven by the same sequence.
- *
- * The midpoint dissolve is gated on the incoming photo being
- * decoded (see lib/flight.ts): it never starts while the photo is
- * still pending, so the stage never shows a black frame. Every
- * room's photo is decoded up front (see the preload below), so the
- * reveal never waits on a decode and never shows a blank. No photo
- * scale ever drops below 1 while visible, and the photos are
- * oversized 2% in CSS, so the viewport is always covered. Taps
- * cannot flash a tap highlight (see index.css).
+ * The video element is keyed by its clip, so every leg gets a
+ * fresh element that starts at 0 and autoplays (muted + playsInline,
+ * so autoplay is allowed). An effect also calls play() explicitly
+ * — belt and braces for browsers that need it — guarded so a
+ * missing media implementation (jsdom) cannot throw. The base
+ * photo never moves, never remounts, and never has a transform:
+ * it is a plain <div> + <img>, so there is nothing left to stutter.
  */
 export default function Flight({ controller }: { controller: FlightController }) {
-  const {
-    current,
-    incoming,
-    outgoing,
-    flying,
-    legMs,
-    photo,
-    dissolve,
-    scaleMV,
-    zMV,
-    rxMV,
-    dissolveMV,
-  } = controller;
+  const { current, incoming, outgoing, flying, legMs, photo, video } = controller;
 
   const layers = SCENES.map((_scene, index) => {
     let mode: LayerMode = 'idle';
@@ -336,30 +283,39 @@ export default function Flight({ controller }: { controller: FlightController })
     return { index, mode };
   });
 
-  // The single visible photo. Its source is driven by the state
-  // machine's `photo` field (flipped by the cut at the midpoint of
-  // the leg). Its 3D pose is driven by the flight sequence in
-  // lib/flight.ts: standalone `animate()` calls on `zMV`,
-  // `scaleMV` and `rxMV`, awaited phase by phase — no animation
-  // controls, no effect restarting the move. The element binds the
-  // three motion values in its style (`z` = translateZ, under the
-  // stage's perspective, so the camera moves forward through
-  // space; `rotateX` = camera pitch), so the pose updates as the
-  // sequence runs, and the source flip cannot restart or cancel
-  // it. The perspective lives on `.flight` (see index.css).
+  // The single static photo. Its source is driven by the state
+  // machine's `photo` field: it flips to the destination the
+  // moment a flight starts, so the destination still is already
+  // underneath the video while the clip plays. It has NO transform
+  // and never moves — the motion is entirely inside the video.
+  // Fully opaque at all times.
   const photoSrc = asset(SCENES[photo].img);
 
   // Decode every room photo up front, so a click never waits on a
-  // fresh decode and the midpoint dissolve never shows a black
-  // frame. (The images are in the DOM — the visible photo plus the
-  // preload strip below — decodePhoto() makes sure the bitmaps are
-  // ready. The flight sequence awaits the decode again before
-  // starting the dissolve, so it is gated on it.)
+  // fresh decode and the destination still is ready the moment the
+  // clip ends.
   useEffect(() => {
     for (const file of UNIQUE_PHOTOS) {
       decodePhoto(asset(file));
     }
   }, []);
+
+  // Play the leg's clip as soon as it mounts. Muted + playsInline +
+  // autoPlay is the standard autoplay pattern; the explicit play()
+  // is belt and braces for browsers that need it. Guarded: in
+  // jsdom there is no media implementation, so play() is a no-op
+  // and the timer still drives the flight.
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  useEffect(() => {
+    const v = videoRef.current;
+    if (!v || !video) return;
+    try {
+      const p = v.play() as unknown as Promise<void> | undefined;
+      if (p && typeof p.catch === 'function') p.catch(() => {});
+    } catch {
+      // No media (jsdom) — the timer still drives the flight.
+    }
+  }, [video]);
 
   const hint =
     !flying && current !== SCENES.length - 1
@@ -377,50 +333,38 @@ export default function Flight({ controller }: { controller: FlightController })
       role="group"
       aria-label="SARAB — click, or press the Right arrow key, to step inside"
     >
-      {/* The base photo — the room the camera is in. STABLE: no
-          `key`, so it never remounts and the zoom is never reset by
-          a re-render. The source flips to the next room at the cut
-          (after the dissolve), and the scale animation runs through
-          that flip untouched, because it is driven by the flight
-          sequence on `scaleMV` (see lib/flight.ts), not by
-          declarative props or animation controls. Fully opaque at
-          all times. */}
-      <motion.div
-        className="photo"
-        style={{ scale: scaleMV, z: zMV, rotateX: rxMV, willChange: 'transform' }}
-        aria-hidden="true"
-      >
+      {/* The base photo — the room the camera is in. STATIC: a plain
+          <div> + <img>, no transform, no motion values, never
+          remounts. The source flips to the destination the moment
+          a flight starts (see lib/flight.ts), so the destination
+          still is already underneath the video while the clip
+          plays — when the clip ends and unmounts, the still is
+          revealed with no jump, because the clip's last frame IS
+          this photo at rest. Fully opaque at all times. */}
+      <div className="photo" aria-hidden="true">
         <img className="photo-img" src={photoSrc} alt="" />
-      </motion.div>
+      </div>
 
-      {/* The dissolve layer — the incoming room fading in over the
-          base photo at the pass-through. Mounted only while the
-          dissolve runs (~280ms). It shares the base photo's 3D
-          pose (same zMV / scaleMV / rxMV), so both photos fly
-          identically, and its opacity is bound to `dissolveMV`,
-          which the flight sequence animates 0 → 1 (it starts at
-          0, so the layer mounts invisible — `initial` is belt and
-          braces). It paints above the base because it comes later
-          in the DOM (both z-index 0), and below the overlay layers
-          (z-index 1/3). When the dissolve completes the base flips
-          to this same shot and this layer unmounts — no visual
-          change, because the base then shows the same image at the
-          same 3D pose. */}
-      {dissolve !== null && (
-        <motion.div
-          className="photo photo-dissolve"
-          initial={{ opacity: 0 }}
-          style={{
-            scale: scaleMV,
-            z: zMV,
-            rotateX: rxMV,
-            opacity: dissolveMV,
-            willChange: 'transform, opacity',
-          }}
+      {/* The leg's video clip — the flight itself. Mounted only
+          while a video flight runs. Keyed by its clip, so every leg
+          gets a fresh element that starts at 0 and autoplays.
+          It paints above the base photo (same z-index 0, later in
+          the DOM) and below the overlay layers (z-index 1/3).
+          Muted + playsInline + autoPlay, so it plays without a
+          user gesture in the click handler's wake. When the flight
+          lands it unmounts and the destination still shows. */}
+      {video && (
+        <video
+          key={video}
+          ref={videoRef}
+          className="flight-video"
+          src={asset(video)}
+          muted
+          playsInline
+          preload="auto"
+          autoPlay
           aria-hidden="true"
-        >
-          <img className="photo-img" src={asset(SCENES[dissolve].img)} alt="" />
-        </motion.div>
+        />
       )}
 
       {layers.map(({ index, mode }) => (
@@ -438,6 +382,15 @@ export default function Flight({ controller }: { controller: FlightController })
       <div className="photo-preload" aria-hidden="true">
         {UNIQUE_PHOTOS.map((file) => (
           <img key={file} src={asset(file)} alt="" />
+        ))}
+      </div>
+
+      {/* Preload every leg clip up front (hidden, no autoplay), so
+          a click never waits on a download — the clip is already
+          buffered and starts instantly. Four clips, ~2.4MB total. */}
+      <div className="video-preload" aria-hidden="true">
+        {LEG_VIDEOS.map((file) => (
+          <video key={file} src={asset(file)} preload="auto" muted playsInline />
         ))}
       </div>
 
