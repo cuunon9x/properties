@@ -90,11 +90,17 @@ describe('flight state machine', () => {
     expect(landed.outgoing).toBeNull();
   });
 
-  it('advance from the living room passes through the hallway into the suite', () => {
+  it('advance from the living room flies straight into the suite — the "Further in." pass-through shows the suite photo, not a hallway', () => {
     const atLiving: FlightState = { current: 3, flight: null, outgoing: null, photo: 3, dissolve: null };
     const plan = planAdvance(3)!;
     expect(plan.shots).toEqual([4, 5]);
     expect(plan.destination).toBe(5);
+    // The "Further in." pass-through now shows the suite photo:
+    // leg 0 changes the photo (living-room → master-suite) and
+    // leg 1 is the same photo (a drift into the room). There is no
+    // dark hallway leg in between anymore.
+    expect(SCENES[4].img).toBe('master-suite.webp');
+    expect(SCENES[4].img).toBe(SCENES[5].img);
     const s = flightReducer(atLiving, { type: 'start', plan });
     expect(s.flight?.shots).toEqual([4, 5]);
   });
@@ -186,18 +192,19 @@ describe('drone fly-in', () => {
     expect(LEG_MS).toBe(1600);
   });
 
-  it('the drone flies in to 1.8x, then zooms out to reveal', () => {
-    // A photo-change leg flies in (scale 1 → 1.8), passes through
-    // at the peak, and reveals by zooming out to 1. 1.8x is deep
-    // enough that the image is abstract detail at the peak (the
-    // pass-through reads as flying through the glass) and light
-    // enough for a phone GPU now that the photos are 1200×800.
-    // One peak for every screen and every direction. The sequence
-    // animates the scale directly (fly-in then reveal), so the
-    // shape of the flight is: 1 → PEAK over the first half of the
-    // leg, PEAK → 1 over the second half — and the two halves add
-    // up to exactly one leg.
-    expect(PEAK).toBe(1.8);
+  it('the drone flies in to 1.5x, then zooms out to reveal', () => {
+    // A photo-change leg flies in (scale 1 → 1.5), passes through
+    // at the peak, and reveals by zooming out to 1. 1.5x is gentle
+    // enough not to feel like a lunge on a portrait phone (at
+    // 1.8x the pool photo zoomed so tight the crop went very
+    // narrow), and the 280ms dissolve — not the zoom depth — is
+    // what masks the content change now. One peak for every screen
+    // and every direction. The sequence animates the scale
+    // directly (fly-in then reveal), so the shape of the flight
+    // is: 1 → PEAK over the first half of the leg, PEAK → 1 over
+    // the second half — and the two halves add up to exactly one
+    // leg.
+    expect(PEAK).toBe(1.5);
     expect(CUT_AT).toBe(0.5);
     const flyInMs = LEG_MS * CUT_AT;
     const revealMs = LEG_MS * (1 - CUT_AT);
@@ -337,21 +344,27 @@ describe('drone fly-in', () => {
     expect(jumped.current).toBe(5);
   });
 
-  it('the living → suite flight has two photo-change legs, so its zoom must restart per leg', () => {
-    // Living → suite passes through the hallway: both legs change
-    // the photo (living-room → hallway → suite), and both are
-    // forward legs, so the drone flies in and reveals on each
-    // leg. The zoom restarts cleanly at the leg boundary — it can
-    // never stall at 1 and leave a leg with no motion ('nhảy loạn
-    // xạ' on a phone). Pool → living is different: its second leg
-    // shows the same photo, so there is no pass-through there,
-    // only a drift.
+  it('the living → suite flight has one photo-change leg and one same-photo drift — no hallway', () => {
+    // Living → suite used to pass through the hallway: both legs
+    // changed the photo (living-room → hallway → suite), and the
+    // dark hallway sat on screen for ~2s between two bright rooms,
+    // reading as a black flash on the user's iPhone ('loạn'). Now
+    // the "Further in." pass-through shows the suite photo
+    // directly: leg 0 changes the photo (living-room →
+    // master-suite) and leg 1 is the same photo (a drift into the
+    // room), exactly like pool → living. No scene uses the hallway
+    // photo anymore.
     const flying = planAdvance(3)!;
     expect(flying.shots).toEqual([4, 5]);
-    // Leg 0 changes the photo (living-room → hallway).
+    // Leg 0 changes the photo (living-room → master-suite).
     expect(SCENES[4].img).not.toBe(SCENES[3].img);
-    // Leg 1 changes the photo again (hallway → suite).
-    expect(SCENES[5].img).not.toBe(SCENES[4].img);
+    expect(SCENES[4].img).toBe('master-suite.webp');
+    // Leg 1 is the same photo (master-suite → master-suite).
+    expect(SCENES[5].img).toBe(SCENES[4].img);
+    // No scene references the hallway photo.
+    for (const s of SCENES) {
+      expect(s.img).not.toBe('hallway.webp');
+    }
     // Pool → living, by contrast: leg 1 is the same photo.
     const poolFlying = planAdvance(1)!;
     expect(poolFlying.shots).toEqual([2, 3]);

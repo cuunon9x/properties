@@ -152,9 +152,11 @@ describe('SARAB app', () => {
     const { container } = render(<App />);
     const imgs = [...container.querySelectorAll('#flight img')];
     // One visible photo + one hidden preload <img> per
-    // unique photo (7 total, 6 unique files — the living-room photo
-    // is shared by its chapter and the room).
-    expect(imgs.length).toBe(7);
+    // unique photo (6 total, 5 unique files — the living-room photo
+    // is shared by its chapter and the room, and the master-suite
+    // photo is shared by its chapter and the room; the dark
+    // hallway is no longer part of the journey).
+    expect(imgs.length).toBe(6);
     // Exactly one photo is visible on mount — the tower. There is
     // only ever one visible photo element (no reveal element),
     // even during a flight.
@@ -164,7 +166,6 @@ describe('SARAB app', () => {
       'hero-tower.webp',
       'pool-deck.webp',
       'living-room.webp',
-      'hallway.webp',
       'master-suite.webp',
       'suite-detail.webp',
     ]) {
@@ -245,15 +246,15 @@ describe('SARAB app', () => {
     expect(container.querySelectorAll('#flight .photo-img').length).toBe(1);
   });
 
-  it('the drone zoom actually runs: the photo scale passes 1.5 mid-flight and settles to 1', async () => {
+  it('the drone zoom actually runs: the photo scale rises toward 1.5 mid-flight and settles to 1', async () => {
     // Regression test for the bug that shipped: the scale keyframes
     // were configured (1 → 2.2 → 1) but never rendered in a real
     // Chrome — the photo was never caught above 1.2x, so the
     // midpoint swap was an unmasked hard cut. The zoom is now driven
-    // imperatively (photoControls.start at every leg start), so the
-    // scale must provably change during the flight. Read it off the
-    // element's inline transform: mid fly-in it is deeply zoomed,
-    // and after landing it is back at 1.
+    // imperatively (direct animate() calls in the click handler),
+    // so the scale must provably change during the flight. Read it
+    // off the element's inline transform: mid fly-in it is well on
+    // its way to the 1.5x peak, and after landing it is back at 1.
     vi.useFakeTimers();
     const { container } = render(<App />);
     const stage = container.querySelector('#flight') as HTMLElement;
@@ -265,21 +266,24 @@ describe('SARAB app', () => {
     expect(scaleOf(photo())).toBe(1);
     fireEvent.click(stage);
     // 700ms into the 1600ms leg (the fly-in is 800ms): the zoom is
-    // near its 1.8x peak. Advance in small steps so Motion's rAF
-    // loop progresses (see waitLeg).
+    // well on its way to its 1.5x peak. Advance in small steps so
+    // Motion's rAF loop progresses (see waitLeg).
     await waitLeg(700);
-    expect(scaleOf(photo())).toBeGreaterThan(1.5);
+    expect(scaleOf(photo())).toBeGreaterThan(1.3);
     // After the flight lands, the photo settles back to scale 1.
     await waitLeg(LEG_MS);
     expect(scaleOf(photo())).toBe(1);
   });
 
-  it('the living → suite flight flies in deep on BOTH legs — the hallway never sits static at 1x', async () => {
-    // The hallway is a doorway you fly THROUGH, not a room you stop
-    // in. On the user's laptop it sat static at 1x for ~1s (a dark
-    // corridor with a bright slit dead centre) because the zoom did
-    // not render. With the imperative zoom, both legs fly in deep:
-    // leg 0 (living → hallway) and leg 1 (hallway → suite).
+  it('the living → suite flight flies straight into the suite — no dark hallway in between', async () => {
+    // Living → suite used to pass through the dark hallway: the
+    // screen went dark for ~2s between two bright rooms, reading
+    // as a black flash on the user's iPhone ('loạn'). Now the
+    // "Further in." pass-through shows the suite photo directly:
+    // leg 0 (living → suite) is the one photo-change leg — it
+    // flies in toward the 1.5x peak and dissolves into the suite
+    // — and leg 1 is the same photo (a drift into the room).
+    // The hallway photo must never appear.
     vi.useFakeTimers();
     const { container } = render(<App />);
     const stage = container.querySelector('#flight') as HTMLElement;
@@ -297,21 +301,21 @@ describe('SARAB app', () => {
     await waitLeg(LEG_MS);
     await waitLeg(LEG_MS); // living
     expect(landedScenes(container)).toEqual(['living']);
-    click(); // "Further in." — leg 0: living → hallway
+    click(); // "Further in." — leg 0: living → suite (photo-change)
     // 700ms into the 1600ms leg (fly-in is 800ms): the zoom is
-    // near its 1.8x peak, well above 1.5.
+    // well on its way to its 1.5x peak.
     await waitLeg(700);
-    expect(scaleOf(photo())).toBeGreaterThan(1.5);
+    expect(scaleOf(photo())).toBeGreaterThan(1.3);
     await waitLeg(LEG_MS - 700);
-    expect(photoImg().getAttribute('src')).toContain('hallway.webp');
-    // Leg 1: hallway → suite. Mid fly-in of the 1600ms room leg
-    // the zoom is deep again — it restarted at the leg boundary,
-    // it did not stall at 1.
-    await waitLeg(700);
-    expect(scaleOf(photo())).toBeGreaterThan(1.5);
-    await waitLeg(LEG_MS - 700);
+    // Leg 0 landed on the suite photo — never the hallway.
+    expect(photoImg().getAttribute('src')).toContain('master-suite.webp');
+    expect(photoImg().getAttribute('src')).not.toContain('hallway.webp');
+    // Leg 1: same photo (a drift into the room). It lands on the
+    // suite with the suite photo still showing.
+    await waitLeg(LEG_MS);
     expect(landedScenes(container)).toEqual(['suites']);
     expect(photoImg().getAttribute('src')).toContain('master-suite.webp');
+    expect(photoImg().getAttribute('src')).not.toContain('hallway.webp');
   });
 
   it('the pool → living chapter leg flies in deep — the Step inside. pass-through is slow and smooth', async () => {
@@ -336,9 +340,9 @@ describe('SARAB app', () => {
     expect(landedScenes(container)).toEqual(['pool']);
     click(); // "Step inside." — leg 0: pool → living-room (chapter)
     // 700ms into the 1600ms leg (fly-in is 800ms): the zoom is
-    // near its 1.8x peak, well above 1.5.
+    // well on its way to its 1.5x peak.
     await waitLeg(700);
-    expect(scaleOf(photo())).toBeGreaterThan(1.5);
+    expect(scaleOf(photo())).toBeGreaterThan(1.3);
     // The leg completes: the photo flipped to the living room at
     // the pass-through, and the room leg settles onto it.
     await waitLeg(LEG_MS - 700);
