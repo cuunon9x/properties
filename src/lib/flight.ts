@@ -48,30 +48,44 @@
 // `start` guard, and the sequence's own running flag), so rapid
 // clicking cannot start a second sequence.
 //
-// One flight, one speed, one peak (kept from the first rewrite):
+// One flight, one speed, one peak — now in 3D (2026-12-07). The
+// user said it plainly after the hallway removal: 'Vẫn loạn, ko
+// biết làm kiểu 3d drone à' — still chaotic, can't you do a 3D
+// drone? Every version so far was only a 2D ZOOM (a flat photo
+// getting bigger), and a 2D zoom, however smooth, never feels like
+// a camera flying through space — which is why it kept reading as
+// 'loạn'. So the flight is now a REAL 3D move: the stage carries
+// a CSS perspective (1000px, see index.css) and the photo flies
+// on translateZ + scale + rotateX at once. The camera moves
+// FORWARD through space (translateZ -600 → 0 under perspective),
+// pitches down as it rears back (rotateX 0 → 6°), then levels as
+// it dives — and the apparent growth comes from the perspective,
+// not the scale. See the 3D constants (PERSPECTIVE_PX, REST_Z,
+// FAR_Z, FAR_SCALE, FAR_RX, PEAK_Z, PULLBACK_AT) and
+// `apparentCoverage` for the coverage guarantee.
 //   - Every leg lasts LEG_MS (1600ms). Rooms and chapters alike.
-//   - Every photo-change leg flies in to PEAK (1.5x) and reveals
-//     back to 1. At 1.5x the image is still recognisable, so the
-//     DISSOLVE — not the zoom depth — is what masks the content
-//     change: the zoom stays gentle and the dissolve makes the swap
-//     smooth. 1.5x is gentle enough not to feel like a lunge on a
-//     portrait phone (at 1.8x the pool photo zoomed so tight the
-//     crop went very narrow), and with the light 1200×800 photos
-//     the per-frame GPU cost stays low.
-//   - FLY IN (first half): scale 1 → 1.5, ease-in, so the camera
-//     picks up speed as it approaches the building.
+//   - Every photo-change leg flies in 3D to the peak and reveals
+//     back to rest. At the peak the image is still recognisable,
+//     so the DISSOLVE — not the zoom depth — is what masks the
+//     content change.
+//   - FLY IN (first half): a keyframed 3D move — from the live
+//     rest pose it pulls back to the far pose (z -600, scale 1.5,
+//     pitched down 6°, ~200ms wind-up), then dives to the peak
+//     (z 0, scale 1.5, level), ease-in, so the camera picks up
+//     speed as it approaches the building.
 //   - PASS THROUGH (at the peak, the midpoint): the next room
 //     DISSOLVES in over the current one (~280ms): a second photo
-//     layer fades in while both keep zooming. The dissolve is
-//     short on purpose — a long crossfade lingered as a muddy
-//     double-exposure. Outside the dissolve window there is one
-//     photo, so no double-exposure can linger. The dissolve is
-//     gated on the incoming photo being decoded, so it never
+//     layer fades in while both keep the same 3D transform. The
+//     dissolve is short on purpose — a long crossfade lingered as
+//     a muddy double-exposure. Outside the dissolve window there
+//     is one photo, so no double-exposure can linger. The dissolve
+//     is gated on the incoming photo being decoded, so it never
 //     starts on a photo that is not ready.
-//   - REVEAL (second half): the next room zooms out 1.5 → 1,
-//     ease-out, so the drone slows as it arrives and the room is
-//     revealed gently. The reveal starts when the dissolve starts
-//     (so it overlaps the dissolve and the leg stays 1600ms).
+//   - REVEAL (second half): the next room pulls back to its rest
+//     hover (z 0 → -150, scale 1.5 → 1, level), ease-out, so the
+//     drone slows as it arrives and the room is revealed gently.
+//     The reveal starts when the dissolve starts (so it overlaps
+//     the dissolve and the leg stays 1600ms).
 //   - A same-photo leg (chapter → its room) only drifts a little
 //     further in — the photo is already the right one.
 // The overlay (scrim + copy) dissolves with a no-dip crossfade —
@@ -141,6 +155,91 @@ export const DISSOLVE_MS = 280;
  * mobile/desktop branching, no shallower back peak.
  */
 export const PEAK = 1.5;
+
+/**
+ * The 3D drone flight (2026-12-07): the user said it plainly —
+ * every version so far was only a 2D ZOOM (a flat photo getting
+ * bigger), not a 3D drone. A 2D zoom, however smooth, never feels
+ * like a camera flying through space, which is why it kept
+ * reading as 'loạn'. So the flight is now a REAL 3D move: the
+ * stage has a CSS perspective (see index.css, PERSPECTIVE_PX)
+ * and the photo flies on three transform values at once —
+ * translateZ (depth), scale, and rotateX (camera pitch). When
+ * translateZ moves forward under perspective, the image grows
+ * because the CAMERA moved, not because it was scaled — that is
+ * the depth the 2D zoom could never give.
+ *
+ * The poses (all in the photo's own transform, bound in
+ * Flight.tsx):
+ *   - REST (standing still in a room): z = REST_Z (-150px),
+ *     scale 1, rotateX 0. The camera hovers a little back from
+ *     the photo, level.
+ *   - FAR (the fly-in's wind-up keyframe): z = FAR_Z (-600px),
+ *     scale FAR_SCALE (1.5), rotateX FAR_RX (6°). Far away and
+ *     pitched slightly down, like a drone rearing back and
+ *     nosing down before it dives.
+ *   - PEAK (the pass-through, the leg midpoint): z = PEAK_Z
+ *     (0px), scale PEAK (1.5), rotateX 0. Right up against the
+ *     photo, level — the camera has arrived at the building.
+ * The fly-in is ONE keyframed animate() per value (times
+ * [0, PULLBACK_AT, 1]): it starts at the LIVE values (the rest
+ * pose — no jump), pulls back to the far pose (the wind-up,
+ * ~200ms), then dives to the peak. The reveal runs the peak back
+ * to rest (z 0 → -150, scale 1.5 → 1, rotateX 0), so the camera
+ * pulls back slightly and settles. A same-photo leg only drifts
+ * a little further in (z → DRIFT_Z, scale → ZOOM_SAME_PHOTO).
+ *
+ * WHY FAR_SCALE is 1.5, not 1: under a 1000px perspective,
+ * translateZ(-600px) shrinks the photo to 1000/1600 = 0.625× of
+ * its size. At scale 1 the photo would cover only ~78% of the
+ * viewport and the dark stage would show at the edges — a
+ * flicker. Scale 1.5 compensates (0.625 × 1.5 ≈ 0.94, times the
+ * 124% overscan = ~116% coverage), so the photo stays covering.
+ * And because the far scale EQUALS the peak scale (1.5), the
+ * scale does not change at all during the dive — every bit of
+ * the apparent growth from far to peak comes from the
+ * perspective (translateZ), i.e. from the camera moving forward.
+ * That is the whole point: the growth is 3D motion, not 2D zoom.
+ * The overscan (see .photo in index.css, inset -12% = 124%)
+ * is sized so every pose covers: rest ≈108%, far ≈116%,
+ * peak ≈186%, same-photo end ≈120% (all ≥ 100%).
+ * See `apparentCoverage` and its test.
+ */
+export const PERSPECTIVE_PX = 1000;
+/** The camera's rest depth: a little back from the photo. */
+export const REST_Z = -150;
+/** The fly-in's far keyframe: deep back, before the dive. */
+export const FAR_Z = -600;
+/** Scale at the far keyframe: equals PEAK (see above — it
+    compensates the perspective shrink, so the dive's growth is
+    pure translateZ). */
+export const FAR_SCALE = 1.5;
+/** Camera pitch at the far keyframe: 6° nose-down. */
+export const FAR_RX = 6;
+/** translateZ at the peak: right up against the photo. */
+export const PEAK_Z = 0;
+/** Where the fly-in hits the far pose (fraction of the fly-in):
+    0.25 = a ~200ms wind-up, then a ~600ms dive. */
+export const PULLBACK_AT = 0.25;
+/** Same-photo drift depth: a little further in than rest. */
+export const DRIFT_Z = -100;
+/** The photo's CSS size as a fraction of the viewport
+    (inset -12% in index.css = 124%). Must match the CSS, or the
+    coverage math in `apparentCoverage` is wrong. */
+export const PHOTO_SIZE = 1.24;
+
+/**
+ * Apparent coverage of the viewport by the photo at a 3D pose:
+ * the photo's CSS size (PHOTO_SIZE) times the perspective factor
+ * (PERSPECTIVE_PX / (PERSPECTIVE_PX - z)) times the scale. ≥ 1
+ * means the photo covers the viewport (no dark edges showing);
+ * < 1 means the stage would show through — a flicker. The
+ * poses are chosen so every one covers (see the constants
+ * above); this is the testable form of that guarantee.
+ */
+export function apparentCoverage(z: number, scale: number): number {
+  return PHOTO_SIZE * (PERSPECTIVE_PX / (PERSPECTIVE_PX - z)) * scale;
+}
 
 /** Same-photo leg (chapter → its room): the photo is already
     there, so it only drifts a little further in. */
@@ -429,8 +528,22 @@ export interface FlightController {
   /** The photo's live scale, driven by the flight sequence
       (standalone `animate()` calls on this value — not by React
       props, not by animation controls). The photo element binds
-      it in its style. */
+      it in its style, together with zMV and rxMV. */
   scaleMV: MotionValue<number>;
+  /** The photo's live depth (translateZ, px), driven by the
+      flight sequence alongside scaleMV. REST_Z (-150) at rest,
+      FAR_Z (-600) at the fly-in's wind-up keyframe, PEAK_Z (0)
+      at the peak. Bound as `z` in the photo element's style,
+      under the stage's perspective — this is what makes the
+      flight 3D: the camera moves forward through space, and the
+      perspective (not the scale) grows the image. */
+  zMV: MotionValue<number>;
+  /** The photo's live camera pitch (rotateX, degrees), driven
+      by the flight sequence alongside scaleMV. 0 at rest and at
+      the peak, FAR_RX (6°) at the fly-in's wind-up keyframe —
+      the drone nosing down as it rears back, then levelling as
+      it dives. Bound as `rotateX` in the photo element's style. */
+  rxMV: MotionValue<number>;
   /** The dissolve layer's live opacity, driven by the flight
       sequence. 0 when no dissolve is running. */
   dissolveMV: MotionValue<number>;
@@ -467,26 +580,32 @@ export function usePrefersReducedMotion(): boolean {
  * directly by the click handler — no driver effect, no animation
  * controls. The sequence awaits each phase before starting the
  * next, so every leg runs to completion and the next leg starts
- * from a clean state: fly in (scale 1 → 1.5, ease-in) → wait for
- * the incoming photo to decode → dissolve it in over the outgoing
- * one (280ms) while the reveal starts → flip the base photo (the
- * cut) → wait for the reveal (scale 1.5 → 1, ease-out) → complete
- * the leg. Every photo was decoded at mount, so the decode wait
- * is normally ~0ms — it is only a safety net against a bitmap
+ * from a clean state: fly in 3D (keyframed: live rest → far
+ * z -600 / scale 1.5 / pitched 6° → peak z 0 / scale 1.5 /
+ * level, ease-in) → wait for the incoming photo to decode →
+ * dissolve it in over the outgoing one (280ms) while the reveal
+ * starts → flip the base photo (the cut) → wait for the reveal
+ * (z 0 → -150, scale 1.5 → 1, level, ease-out) → complete the
+ * leg. Every photo was decoded at mount, so the decode wait is
+ * normally ~0ms — it is only a safety net against a bitmap
  * evicted under memory pressure, so the stage never shows a black
  * frame. Each `animate()` is a fresh standalone call on the motion
- * value (the -VERSE pattern), starting from the LIVE scale
- * (`scaleMV.get()`), with a SINGLE ease — never a nested ease
- * array — so a leg boundary can never snap and a later leg cannot
- * inherit a stale animation. A click during a flight is ignored
- * three ways: the handler guard (`state.flight`), the reducer's
- * `start` guard, and the sequence's own running flag. Reduced
- * motion jumps instantly instead of flying.
+ * values (the -VERSE pattern), starting from the LIVE pose
+ * (`zMV.get()` / `scaleMV.get()` / `rxMV.get()`), with a SINGLE
+ * ease — never a nested ease array — so a leg boundary can never
+ * snap and a later leg cannot inherit a stale animation. A click
+ * during a flight is ignored three ways: the handler guard
+ * (`state.flight`), the reducer's `start` guard, and the
+ * sequence's own running flag. Reduced motion jumps instantly
+ * instead of flying.
  */
 export function useFlight(): FlightController {
   const [state, dispatch] = useReducer(flightReducer, initialFlightState);
   const reduced = usePrefersReducedMotion();
   const scaleMV = useMotionValue(1);
+  // The 3D pose, at rest: hovered a little back (REST_Z) and level.
+  const zMV = useMotionValue(REST_Z);
+  const rxMV = useMotionValue(0);
   const dissolveMV = useMotionValue(0);
   const runningRef = useRef(false);
 
@@ -513,17 +632,51 @@ export function useFlight(): FlightController {
           const samePhoto = SCENES[shot].img === SCENES[from].img;
           if (samePhoto) {
             // Chapter → its room: the photo is already the right
-            // one, so it only drifts a little further in.
-            await animate(scaleMV, [scaleMV.get(), ZOOM_SAME_PHOTO], {
-              duration: LEG_MS / 1000,
-              ease: DRIFT_EASE,
-            });
+            // one, so it only drifts a little further in — a touch
+            // closer (z → DRIFT_Z) and a touch bigger (scale),
+            // level. One animate() per value, same duration/ease.
+            await Promise.all([
+              animate(zMV, [zMV.get(), DRIFT_Z], {
+                duration: LEG_MS / 1000,
+                ease: DRIFT_EASE,
+              }),
+              animate(scaleMV, [scaleMV.get(), ZOOM_SAME_PHOTO], {
+                duration: LEG_MS / 1000,
+                ease: DRIFT_EASE,
+              }),
+              animate(rxMV, [rxMV.get(), 0], {
+                duration: LEG_MS / 1000,
+                ease: DRIFT_EASE,
+              }),
+            ]);
           } else {
-            // Phase 1 — fly in to the peak.
-            await animate(scaleMV, [scaleMV.get(), PEAK], {
-              duration: (LEG_MS * CUT_AT) / 1000,
-              ease: IN_EASE,
-            });
+            // Phase 1 — fly in to the peak, in 3D. ONE keyframed
+            // animate() per value, same times and ease: it starts
+            // at the LIVE pose (the rest — no jump), pulls back to
+            // the far pose (z FAR_Z, scale FAR_SCALE, pitched down
+            // FAR_RX — the wind-up, ~200ms), then dives to the
+            // peak (z PEAK_Z, scale PEAK, level). The scale is
+            // already PEAK at the far keyframe and does not change
+            // during the dive, so the dive's growth comes purely
+            // from the perspective (translateZ) — the camera moving
+            // forward, not a 2D zoom.
+            await Promise.all([
+              animate(zMV, [zMV.get(), FAR_Z, PEAK_Z], {
+                duration: (LEG_MS * CUT_AT) / 1000,
+                times: [0, PULLBACK_AT, 1],
+                ease: IN_EASE,
+              }),
+              animate(scaleMV, [scaleMV.get(), FAR_SCALE, PEAK], {
+                duration: (LEG_MS * CUT_AT) / 1000,
+                times: [0, PULLBACK_AT, 1],
+                ease: IN_EASE,
+              }),
+              animate(rxMV, [rxMV.get(), FAR_RX, 0], {
+                duration: (LEG_MS * CUT_AT) / 1000,
+                times: [0, PULLBACK_AT, 1],
+                ease: IN_EASE,
+              }),
+            ]);
             // Pass-through — decode-gated dissolve. The dissolve
             // never starts while the incoming photo is still
             // pending, so the stage never shows a black frame.
@@ -532,11 +685,23 @@ export function useFlight(): FlightController {
             dispatch({ type: 'dissolve', legIndex: i });
             // Phase 2 — reveal. It starts NOW, so it overlaps the
             // dissolve and the leg stays 1600ms: the room is
-            // already opening up while the new shot fades in.
-            const reveal = animate(scaleMV, [scaleMV.get(), 1], {
-              duration: (LEG_MS * (1 - CUT_AT)) / 1000,
-              ease: OUT_EASE,
-            });
+            // already opening up while the new shot fades in. The
+            // camera pulls back slightly to its rest hover (z
+            // PEAK_Z → REST_Z, scale PEAK → 1, level).
+            const reveal = Promise.all([
+              animate(zMV, [zMV.get(), REST_Z], {
+                duration: (LEG_MS * (1 - CUT_AT)) / 1000,
+                ease: OUT_EASE,
+              }),
+              animate(scaleMV, [scaleMV.get(), 1], {
+                duration: (LEG_MS * (1 - CUT_AT)) / 1000,
+                ease: OUT_EASE,
+              }),
+              animate(rxMV, [rxMV.get(), 0], {
+                duration: (LEG_MS * (1 - CUT_AT)) / 1000,
+                ease: OUT_EASE,
+              }),
+            ]);
             await animate(dissolveMV, 1, {
               duration: DISSOLVE_MS / 1000,
               ease: 'linear',
@@ -551,16 +716,18 @@ export function useFlight(): FlightController {
         runningRef.current = false;
       }
     },
-    [scaleMV, dissolveMV],
+    [scaleMV, zMV, rxMV, dissolveMV],
   );
 
   const jumpTo = useCallback(
     (target: number) => {
       dispatch({ type: 'jump', target });
       scaleMV.set(1);
+      zMV.set(REST_Z);
+      rxMV.set(0);
       dissolveMV.set(0);
     },
-    [scaleMV, dissolveMV],
+    [scaleMV, zMV, rxMV, dissolveMV],
   );
 
   const advance = useCallback(() => {
@@ -641,6 +808,8 @@ export function useFlight(): FlightController {
     photo: state.photo,
     dissolve: state.dissolve,
     scaleMV,
+    zMV,
+    rxMV,
     dissolveMV,
     advance,
     back,
