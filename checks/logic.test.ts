@@ -1,8 +1,8 @@
 // Pure-logic checks: the locked click-driven flight state machine,
 // scene journey integrity, nav targets, reserve details, and that
-// every referenced photo exists. No DOM needed.
+// every referenced photo exists — and is light. No DOM needed.
 import { describe, it, expect } from 'vitest';
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -15,22 +15,15 @@ import {
 } from '../src/data/scenes';
 import {
   CHAPTER_COPY_AT,
-  CHAPTER_MS,
-  CHAPTER_MS_MOBILE,
-  CHAPTER_OUT_EASE,
   CUT_AT,
   DISSOLVE_MS,
-  DRONE_DRIFT_EASE,
-  DRONE_IN_EASE,
-  DRONE_OUT_EASE,
-  DRONE_PEAK_BACK,
-  DRONE_PEAK_BACK_MOBILE,
-  DRONE_PEAK_DESKTOP,
-  DRONE_PEAK_MOBILE,
-  FLIGHT_MS,
-  FLIGHT_MS_MOBILE,
+  DRIFT_EASE,
+  IN_EASE,
+  LEG_MS,
   OPACITY_INCOMING,
   OPACITY_OUTGOING,
+  OUT_EASE,
+  PEAK,
   STOPS,
   ZOOM_SAME_PHOTO,
   chapterBefore,
@@ -40,7 +33,6 @@ import {
   initialFlightState,
   isStop,
   keyframeValueAt,
-  legMsFor,
   nextStop,
   prevStop,
   stopSceneForId,
@@ -156,13 +148,6 @@ describe('flight state machine', () => {
     expect(s.flight).toBeNull();
   });
 
-  it('a chapter leg is shorter than a room leg', () => {
-    expect(legMsFor(2)).toBe(CHAPTER_MS);
-    expect(legMsFor(4)).toBe(CHAPTER_MS);
-    expect(legMsFor(3)).toBe(FLIGHT_MS);
-    expect(CHAPTER_MS).toBeLessThan(FLIGHT_MS);
-  });
-
   it('nav ids resolve to stops, chapters do not', () => {
     expect(stopSceneForId('tower')).toBe(0);
     expect(stopSceneForId('living')).toBe(3);
@@ -184,24 +169,31 @@ describe('flight state machine', () => {
 });
 
 describe('drone fly-in', () => {
-  it('the drone flies in deep, then zooms out to reveal', () => {
-    // A photo-change leg flies in deep (scale 1 → ~2.2), passes
-    // through at the peak, and reveals by zooming out to 1. A
-    // shallow zoom (1.25) reads as a slideshow; ~2.2 reads as a
-    // drone flying into the building.
-    const fwd = droneScaleKeyframes('forward', false, false);
-    expect(fwd.values).toEqual([1, DRONE_PEAK_DESKTOP, 1]);
+  it('one flight, one speed: every leg lasts 1600ms', () => {
+    // The rewrite has a single duration for every leg — rooms and
+    // chapters alike — so the flight has one steady rhythm. No
+    // chapter-specific timing, no mobile timing.
+    expect(LEG_MS).toBe(1600);
+  });
+
+  it('the drone flies in to 1.8x, then zooms out to reveal', () => {
+    // A photo-change leg flies in (scale 1 → 1.8), passes through
+    // at the peak, and reveals by zooming out to 1. 1.8x is deep
+    // enough that the image is abstract detail at the peak (the
+    // pass-through reads as flying through the glass) and light
+    // enough for a phone GPU now that the photos are 1200×800.
+    // One peak for every screen and every direction.
+    expect(PEAK).toBe(1.8);
+    const fwd = droneScaleKeyframes(false);
+    expect(fwd.values).toEqual([1, PEAK, 1]);
     expect(fwd.times).toEqual([0, CUT_AT, 1]);
-    expect(DRONE_PEAK_DESKTOP).toBeGreaterThanOrEqual(2.0);
+    expect(fwd.eases).toEqual([IN_EASE, OUT_EASE]);
     expect(keyframeValueAt(fwd.values, fwd.times, 0)).toBe(1);
-    expect(keyframeValueAt(fwd.values, fwd.times, CUT_AT)).toBe(DRONE_PEAK_DESKTOP);
+    expect(keyframeValueAt(fwd.values, fwd.times, CUT_AT)).toBe(PEAK);
     expect(keyframeValueAt(fwd.values, fwd.times, 1)).toBe(1);
-    // Mobile is much shallower, so the peak stays recognisable
-    // detail and the per-frame GPU cost stays low.
-    const mob = droneScaleKeyframes('forward', false, true);
-    expect(mob.values[1]).toBe(DRONE_PEAK_MOBILE);
-    expect(DRONE_PEAK_MOBILE).toBe(1.5);
-    expect(DRONE_PEAK_MOBILE).toBeLessThan(DRONE_PEAK_DESKTOP);
+    // Back is the same peak — no shallower back pass-through, no
+    // mobile/desktop branching.
+    expect(droneScaleKeyframes(false)).toEqual(fwd);
     // The scale only rises to the peak, then only falls.
     let prev = 1;
     for (let i = 1; i <= 100; i++) {
@@ -221,11 +213,11 @@ describe('drone fly-in', () => {
     // peaks — so the content change happens when the image is
     // most abstract. The scale keyframes put their peak there too.
     expect(CUT_AT).toBe(0.5);
-    const fwd = droneScaleKeyframes('forward', false, false);
+    const fwd = droneScaleKeyframes(false);
     expect(fwd.times[1]).toBe(CUT_AT);
     expect(keyframeValueAt(fwd.values, fwd.times, CUT_AT)).toBe(fwd.values[1]);
     // A same-photo leg has no peak and no swap — it only drifts.
-    const same = droneScaleKeyframes('forward', true, false);
+    const same = droneScaleKeyframes(true);
     expect(same.values).toEqual([1, ZOOM_SAME_PHOTO]);
     expect(same.times).toEqual([0, 1]);
   });
@@ -234,11 +226,9 @@ describe('drone fly-in', () => {
     // At the peak the incoming shot begins dissolving in over the
     // outgoing shot (a second photo layer fading in), and only
     // after the dissolve does the base photo flip. A hard src flip
-    // at the peak read as a visible cut on the user's iPhone: at
-    // the 1.5x mobile peak the image is still recognisable, so the
-    // content change was not masked the way it is at the 2.2x
-    // desktop peak — the user reported 'vẫn loạn' even after the
-    // gentler zoom and slower legs on the fresh ?v=3 link. A
+    // at the peak read as a visible cut on the user's iPhone:
+    // the content change was not masked, so the room appeared
+    // suddenly — 'loạn y nguyên' on every previous version. A
     // stale dissolve (a timer firing after its leg finished) is a
     // no-op, and a dissolve on a same-photo leg changes nothing.
     const atPool: FlightState = { current: 1, flight: null, outgoing: null, photo: 1, dissolve: null };
@@ -269,17 +259,16 @@ describe('drone fly-in', () => {
     expect(sameDissolve.dissolve).toBeNull();
   });
 
-  it('the dissolve is short and fits inside the second half of the shortest leg', () => {
+  it('the dissolve is short and fits inside the second half of the leg', () => {
     // The dissolve (~280ms) is long enough to read as a smooth
     // content change (not a cut) and short enough that it never
     // lingers as a double-exposure (the long crossfade that
     // flickered before). It must fit inside the second half of
-    // the shortest leg (the desktop chapter leg: 1600ms * 0.5 =
-    // 800ms), with the reveal still to run after it.
+    // the leg (1600ms * 0.5 = 800ms), with the reveal still to
+    // run after it.
     expect(DISSOLVE_MS).toBeGreaterThanOrEqual(250);
     expect(DISSOLVE_MS).toBeLessThanOrEqual(300);
-    expect(DISSOLVE_MS).toBeLessThan(CHAPTER_MS * (1 - CUT_AT));
-    expect(DISSOLVE_MS).toBeLessThan(FLIGHT_MS_MOBILE * (1 - CUT_AT));
+    expect(DISSOLVE_MS).toBeLessThan(LEG_MS * (1 - CUT_AT));
   });
 
   it('the fly-in accelerates and the reveal decelerates', () => {
@@ -288,120 +277,23 @@ describe('drone fly-in', () => {
     // the reveal is an ease-out (it ends flat, y2 = 1, so the
     // drone slows as it arrives and the room is revealed gently).
     // They are different eases for the two halves of the flight.
-    expect(DRONE_IN_EASE[1]).toBe(0);
-    expect(DRONE_OUT_EASE[3]).toBe(1);
-    expect(DRONE_IN_EASE).not.toEqual(DRONE_OUT_EASE);
-    const fwd = droneScaleKeyframes('forward', false, false);
-    expect(fwd.eases).toEqual([DRONE_IN_EASE, DRONE_OUT_EASE]);
+    expect(IN_EASE[1]).toBe(0);
+    expect(OUT_EASE[3]).toBe(1);
+    expect(IN_EASE).not.toEqual(OUT_EASE);
+    const fwd = droneScaleKeyframes(false);
+    expect(fwd.eases).toEqual([IN_EASE, OUT_EASE]);
     // The same-photo drift is a gentle symmetric ease-in-out.
-    const [x1, y1, x2, y2] = DRONE_DRIFT_EASE;
+    const [x1, y1, x2, y2] = DRIFT_EASE;
     expect(y1).toBe(0);
     expect(y2).toBe(1);
     expect(x1 + x2).toBeCloseTo(1, 10);
   });
 
-  it('back is a shallower pass-through', () => {
-    // Backing out of a room is a shallower pass-through than
-    // plunging in: the drone ducks back through the doorway it
-    // entered, rather than flying deep again.
-    expect(DRONE_PEAK_BACK).toBeGreaterThan(1);
-    expect(DRONE_PEAK_BACK).toBeLessThan(DRONE_PEAK_DESKTOP);
-    const back = droneScaleKeyframes('back', false, false);
-    expect(back.values).toEqual([1, DRONE_PEAK_BACK, 1]);
-    expect(back.times).toEqual([0, CUT_AT, 1]);
-    // On a phone the back pass-through is shallower still (1.3x),
-    // and it stays shallower than the forward peak on both.
-    expect(DRONE_PEAK_BACK_MOBILE).toBe(1.3);
-    expect(DRONE_PEAK_BACK_MOBILE).toBeLessThan(DRONE_PEAK_BACK);
-    expect(DRONE_PEAK_BACK_MOBILE).toBeLessThan(DRONE_PEAK_MOBILE);
-    const backMob = droneScaleKeyframes('back', false, true);
-    expect(backMob.values).toEqual([1, DRONE_PEAK_BACK_MOBILE, 1]);
-    expect(backMob.times).toEqual([0, CUT_AT, 1]);
-  });
-
-  it('the flight is unhurried', () => {
-    // A slightly longer flight (~1.8s) so the drone has time to
-    // fly in deep and reveal the room, not snap. Chapters are
-    // shorter than room legs, but NOT short: the chapter leg is
-    // 1600ms, so the deep zoom + swap + reveal read as a slow
-    // drone move. The old 1000ms squeezed the fly-in and the
-    // reveal into 500ms halves, which read as chaos ('loạn xạ lúc
-    // vào step') on the user's phone, and the cloud verification
-    // could never catch a frame above 1.5x on the pool → living
-    // chapter leg.
-    expect(FLIGHT_MS).toBe(1800);
-    expect(CHAPTER_MS).toBe(1600);
-    expect(CHAPTER_MS).toBeLessThan(FLIGHT_MS);
-    // On a phone every leg is slower still (2000ms): the deep zoom
-    // on a narrow portrait crop is heavier on the GPU, so a slower
-    // leg keeps the flight smooth.
-    expect(FLIGHT_MS_MOBILE).toBe(2000);
-    expect(CHAPTER_MS_MOBILE).toBe(2000);
-    expect(FLIGHT_MS_MOBILE).toBeGreaterThan(FLIGHT_MS);
-    expect(CHAPTER_MS_MOBILE).toBeGreaterThan(CHAPTER_MS);
-  });
-
-  it('on a phone the flight is gentler: a shallower peak and longer legs', () => {
-    // On a portrait phone the landscape photo is cropped to a
-    // narrow vertical slice, so a deep zoom is both more intense
-    // (the visible slice narrows fast) and heavier on the GPU (a
-    // large bitmap scaled in real time) — the user still reported
-    // the 'Step inside.' leg as chaotic ('vẫn loạn nguyên, chưa
-    // fix bất kể gì') after the desktop chapter leg was fixed and
-    // verified smooth. On a phone the flight peaks lower and lasts
-    // longer; desktop is unchanged.
-    expect(legMsFor(2, true)).toBe(CHAPTER_MS_MOBILE);
-    expect(legMsFor(4, true)).toBe(CHAPTER_MS_MOBILE);
-    expect(legMsFor(3, true)).toBe(FLIGHT_MS_MOBILE);
-    expect(legMsFor(1, true)).toBe(FLIGHT_MS_MOBILE);
-    expect(CHAPTER_MS_MOBILE).toBeGreaterThan(CHAPTER_MS);
-    expect(FLIGHT_MS_MOBILE).toBeGreaterThan(FLIGHT_MS);
-    // Desktop is unchanged.
-    expect(legMsFor(2)).toBe(CHAPTER_MS);
-    expect(legMsFor(3)).toBe(FLIGHT_MS);
-    // The forward peak drops from 2.2x to 1.5x on a phone...
-    const mobFwd = droneScaleKeyframes('forward', false, true);
-    expect(mobFwd.values).toEqual([1, DRONE_PEAK_MOBILE, 1]);
-    expect(mobFwd.times).toEqual([0, CUT_AT, 1]);
-    expect(DRONE_PEAK_MOBILE).toBeLessThan(DRONE_PEAK_DESKTOP);
-    // ...and the back peak from 1.6x to 1.3x.
-    const mobBack = droneScaleKeyframes('back', false, true);
-    expect(mobBack.values).toEqual([1, DRONE_PEAK_BACK_MOBILE, 1]);
-    expect(mobBack.times).toEqual([0, CUT_AT, 1]);
-    expect(DRONE_PEAK_BACK_MOBILE).toBeLessThan(DRONE_PEAK_BACK);
-    // Back stays shallower than forward, on both.
-    expect(DRONE_PEAK_BACK_MOBILE).toBeLessThan(DRONE_PEAK_MOBILE);
-    expect(DRONE_PEAK_BACK).toBeLessThan(DRONE_PEAK_DESKTOP);
-    // A same-photo leg is the same gentle drift on both.
-    expect(droneScaleKeyframes('forward', true, true)).toEqual(
-      droneScaleKeyframes('forward', true, false),
-    );
-  });
-
-  it('a chapter leg reveals gently and its line comes in after the pass-through', () => {
-    // A chapter leg ('Step inside.', 'Further in.') reveals with
-    // the gentle CHAPTER_OUT_EASE, not the strong DRONE_OUT_EASE:
-    // the strong ease collapses most of the zoom-out into the
-    // first ~150ms after the cut, so the room snaps nearly to full
-    // frame even when the zoom ran. The chapter reveal spreads the
-    // zoom-out evenly over the whole reveal, so the room opens
-    // over ~400ms. And the chapter line fades in AFTER the
-    // pass-through (CHAPTER_COPY_AT > CUT_AT), so the text fade
-    // never competes with the photo zoom and the swap at the same
-    // instant.
-    const chapter = droneScaleKeyframes('forward', false, false, true);
-    expect(chapter.values).toEqual([1, DRONE_PEAK_DESKTOP, 1]);
-    expect(chapter.eases).toEqual([DRONE_IN_EASE, CHAPTER_OUT_EASE]);
-    expect(CHAPTER_OUT_EASE).not.toEqual(DRONE_OUT_EASE);
-    // A gentle symmetric ease-in-out: slow at both ends, so the
-    // reveal neither plunges at the start nor snaps at the end.
-    const [x1, y1, x2, y2] = CHAPTER_OUT_EASE;
-    expect(y1).toBe(0);
-    expect(y2).toBe(1);
-    expect(x1 + x2).toBeCloseTo(1, 10);
-    // A room leg still uses the strong reveal ease.
-    const room = droneScaleKeyframes('forward', false, false, false);
-    expect(room.eases).toEqual([DRONE_IN_EASE, DRONE_OUT_EASE]);
+  it('the chapter line comes in after the pass-through', () => {
+    // The chapter line ('Step inside.', 'Further in.') fades in
+    // AFTER the pass-through (CHAPTER_COPY_AT > CUT_AT), so the
+    // text fade never competes with the photo zoom and the swap at
+    // the same instant.
     expect(CHAPTER_COPY_AT).toBeGreaterThan(CUT_AT);
   });
 
@@ -437,13 +329,12 @@ describe('drone fly-in', () => {
   it('the living → suite flight has two photo-change legs, so its zoom must restart per leg', () => {
     // Living → suite passes through the hallway: both legs change
     // the photo (living-room → hallway → suite), and both are
-    // forward legs, so the drone flies in deep and reveals on each
-    // leg. The photo is keyed by shot (see Flight.tsx), so each
-    // leg mounts a fresh photo element and the zoom restarts
-    // cleanly at the leg boundary — the zoom can never stall at 1
-    // and leave a leg with no motion ('nhảy loạn xạ' on a phone).
-    // Pool → living is different: its second leg shows the same
-    // photo, so there is no pass-through there, only a drift.
+    // forward legs, so the drone flies in and reveals on each
+    // leg. The zoom restarts cleanly at the leg boundary — it can
+    // never stall at 1 and leave a leg with no motion ('nhảy loạn
+    // xạ' on a phone). Pool → living is different: its second leg
+    // shows the same photo, so there is no pass-through there,
+    // only a drift.
     const atLiving: FlightState = { current: 3, flight: null, outgoing: null, photo: 3, dissolve: null };
     const flying = flightReducer(atLiving, { type: 'advance' });
     expect(flying.flight?.shots).toEqual([4, 5]);
@@ -476,23 +367,10 @@ describe('drone fly-in', () => {
     // dark stage shows at the edges — a flicker. The drone flies
     // in (up to the peak) and reveals (back to 1); it never goes
     // below 1.
-    for (const s of [
-      DRONE_PEAK_DESKTOP,
-      DRONE_PEAK_MOBILE,
-      DRONE_PEAK_BACK,
-      DRONE_PEAK_BACK_MOBILE,
-      ZOOM_SAME_PHOTO,
-    ]) {
-      expect(s).toBeGreaterThanOrEqual(1);
-    }
+    expect(PEAK).toBeGreaterThanOrEqual(1);
+    expect(ZOOM_SAME_PHOTO).toBeGreaterThanOrEqual(1);
     // And the keyframes themselves never dip below 1 anywhere.
-    for (const kf of [
-      droneScaleKeyframes('forward', false, false),
-      droneScaleKeyframes('forward', false, true),
-      droneScaleKeyframes('back', false, false),
-      droneScaleKeyframes('back', false, true),
-      droneScaleKeyframes('forward', true, false),
-    ]) {
+    for (const kf of [droneScaleKeyframes(false), droneScaleKeyframes(true)]) {
       for (let i = 0; i <= 100; i++) {
         expect(keyframeValueAt(kf.values, kf.times, i / 100)).toBeGreaterThanOrEqual(1);
       }
@@ -527,6 +405,18 @@ describe('scenes', () => {
   it('every scene photo exists under public/assets/', () => {
     for (const s of SCENES) {
       expect(existsSync(join(ASSETS, s.img)), `${s.id} -> ${s.img} exists`).toBe(true);
+    }
+  });
+
+  it('every scene photo is light — downscaled for a phone GPU', () => {
+    // The rewrite downscaled the photos from 1920×1280 (~500KB)
+    // to 1200×800 (~80–125KB): scaling a 500KB bitmap in real
+    // time dropped frames on the user's iPhone, which read as
+    // chaos ('loạn y nguyên') on every previous version. A photo
+    // over 200KB means the heavy originals came back.
+    for (const s of SCENES) {
+      const size = statSync(join(ASSETS, s.img)).size;
+      expect(size, `${s.img} is light`).toBeLessThanOrEqual(200 * 1024);
     }
   });
 
