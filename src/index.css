@@ -91,6 +91,19 @@ a {
   /* Dark stage: if any gap ever opened mid-flight it reads as a
      dark fade, never a white flash. */
   background: #0e0b09;
+  /* REAL 3D perspective (must match PERSPECTIVE_PX = 1000 in
+     lib/flight.ts): the photo flies on translateZ under this
+     perspective, so the camera moves forward through space and
+     the image grows because the camera moved — not because it
+     was scaled. A 2D zoom alone never felt like a drone, which
+     is why every previous version read as 'loạn'. 1000px is the
+     middle of the 900–1200px range: strong enough to read as
+     depth, gentle enough that the 3D poses still cover the
+     viewport (see .photo's inset and `apparentCoverage`). The
+     perspective only affects children with a 3D transform
+     (translateZ / rotateX) — the overlay layers (opacity and
+     2D y only) are untouched. */
+  perspective: 1000px;
   /* No tap highlight, no text selection, no long-press callout on
      phones — a tap must only start the flight, never flash. */
   /* Fully inert: `none` (not `manipulation`) — no panning and no
@@ -124,15 +137,23 @@ a {
   pointer-events: auto;
 }
 
-/* Full-bleed photograph. Oversized 2% so the photo always covers
-   the viewport with margin, even at scale exactly 1 — the flight
-   zoom crops inward from there, and no scale ever drops below 1.
-   (No will-change here: only the visible photos are promoted to
-   their own GPU layer, inline in Flight.tsx, so a phone carries at
-   most two large textures during a flight.) */
+/* Full-bleed photograph. Oversized 12% so the photo always
+   covers the viewport with margin, even at the 3D poses: under
+   a 1000px perspective, translateZ(-150px) shrinks the photo to
+   ~87% and translateZ(-600px) to ~63%, so a 2% overscan would
+   leave dark edges showing at the rest and far poses — a flicker.
+   At 124% the poses cover: rest ≈108%, far ≈116% (with the
+   far scale 1.5 compensating the perspective shrink), peak
+   ≈186% (see `apparentCoverage` in lib/flight.ts, and
+   PHOTO_SIZE = 1.24, which must match this inset). The flight
+   zoom crops inward from there, and the photo never drops below
+   full coverage. (No will-change here: only the visible photos
+   are promoted to their own GPU layer, inline in Flight.tsx,
+   so a phone carries at most two large textures during a
+   flight.) */
 .photo {
   position: absolute;
-  inset: -2%;
+  inset: -12%;
   z-index: 0;
 }
 
