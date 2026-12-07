@@ -19,6 +19,7 @@ import {
   CHAPTER_MS_MOBILE,
   CHAPTER_OUT_EASE,
   CUT_AT,
+  DISSOLVE_MS,
   DRONE_DRIFT_EASE,
   DRONE_IN_EASE,
   DRONE_OUT_EASE,
@@ -73,7 +74,7 @@ describe('flight state machine', () => {
   });
 
   it('advance from the pool passes through the "Step inside." pass-through into the living room', () => {
-    const atPool: FlightState = { current: 1, flight: null, outgoing: null, photo: 1 };
+    const atPool: FlightState = { current: 1, flight: null, outgoing: null, photo: 1, dissolve: null };
     const s = flightReducer(atPool, { type: 'advance' });
     expect(s.flight?.shots).toEqual([2, 3]);
     expect(s.flight?.destination).toBe(3);
@@ -81,7 +82,7 @@ describe('flight state machine', () => {
   });
 
   it('a chapter leg lands on the room when it completes', () => {
-    const atPool: FlightState = { current: 1, flight: null, outgoing: null, photo: 1 };
+    const atPool: FlightState = { current: 1, flight: null, outgoing: null, photo: 1, dissolve: null };
     const flying = flightReducer(atPool, { type: 'advance' });
     const mid = flightReducer(flying, { type: 'completeLeg' });
     expect(mid.flight?.legIndex).toBe(1);
@@ -93,25 +94,25 @@ describe('flight state machine', () => {
   });
 
   it('advance from the living room passes through the hallway into the suite', () => {
-    const atLiving: FlightState = { current: 3, flight: null, outgoing: null, photo: 3 };
+    const atLiving: FlightState = { current: 3, flight: null, outgoing: null, photo: 3, dissolve: null };
     const s = flightReducer(atLiving, { type: 'advance' });
     expect(s.flight?.shots).toEqual([4, 5]);
     expect(s.flight?.destination).toBe(5);
   });
 
   it('advance from the suite flies straight to the reserve panel', () => {
-    const atSuites: FlightState = { current: 5, flight: null, outgoing: null, photo: 5 };
+    const atSuites: FlightState = { current: 5, flight: null, outgoing: null, photo: 5, dissolve: null };
     const s = flightReducer(atSuites, { type: 'advance' });
     expect(s.flight?.shots).toEqual([6]);
   });
 
   it('advance at the reserve panel does nothing', () => {
-    const atReserve: FlightState = { current: 6, flight: null, outgoing: null, photo: 6 };
+    const atReserve: FlightState = { current: 6, flight: null, outgoing: null, photo: 6, dissolve: null };
     expect(flightReducer(atReserve, { type: 'advance' })).toBe(atReserve);
   });
 
   it('a click during a flight is ignored', () => {
-    const atPool: FlightState = { current: 1, flight: null, outgoing: null, photo: 1 };
+    const atPool: FlightState = { current: 1, flight: null, outgoing: null, photo: 1, dissolve: null };
     const flying = flightReducer(atPool, { type: 'advance' });
     expect(flightReducer(flying, { type: 'advance' })).toBe(flying);
     expect(flightReducer(flying, { type: 'back' })).toBe(flying);
@@ -119,12 +120,12 @@ describe('flight state machine', () => {
   });
 
   it('back flies straight to the previous room, skipping chapters', () => {
-    const atLiving: FlightState = { current: 3, flight: null, outgoing: null, photo: 3 };
+    const atLiving: FlightState = { current: 3, flight: null, outgoing: null, photo: 3, dissolve: null };
     const s = flightReducer(atLiving, { type: 'back' });
     expect(s.flight?.shots).toEqual([1]);
     expect(s.flight?.direction).toBe('back');
     expect(s.flight?.destination).toBe(1);
-    const atSuites: FlightState = { current: 5, flight: null, outgoing: null, photo: 5 };
+    const atSuites: FlightState = { current: 5, flight: null, outgoing: null, photo: 5, dissolve: null };
     expect(flightReducer(atSuites, { type: 'back' }).flight?.shots).toEqual([3]);
   });
 
@@ -137,7 +138,7 @@ describe('flight state machine', () => {
     expect(s.flight?.shots).toEqual([5]);
     expect(s.flight?.direction).toBe('forward');
     const back = flightReducer(
-      { current: 5, flight: null, outgoing: null, photo: 5 },
+      { current: 5, flight: null, outgoing: null, photo: 5, dissolve: null },
       { type: 'goTo', target: 0 },
     );
     expect(back.flight?.shots).toEqual([0]);
@@ -145,7 +146,7 @@ describe('flight state machine', () => {
   });
 
   it('a nav jump to the room you are in does nothing', () => {
-    const atLiving: FlightState = { current: 3, flight: null, outgoing: null, photo: 3 };
+    const atLiving: FlightState = { current: 3, flight: null, outgoing: null, photo: 3, dissolve: null };
     expect(flightReducer(atLiving, { type: 'goTo', target: 3 })).toBe(atLiving);
   });
 
@@ -229,26 +230,56 @@ describe('drone fly-in', () => {
     expect(same.times).toEqual([0, 1]);
   });
 
-  it('the photo flips discretely at the pass-through, with no intermediate', () => {
-    // The swap is a single-photo-element src flip at the peak —
-    // one state change, no opacity, no overlap — so a
-    // double-exposure is impossible by construction. A stale cut
-    // (a timer firing after its leg finished) is a no-op.
-    const atPool: FlightState = { current: 1, flight: null, outgoing: null, photo: 1 };
+  it('the pass-through is a short dissolve, not a hard cut', () => {
+    // At the peak the incoming shot begins dissolving in over the
+    // outgoing shot (a second photo layer fading in), and only
+    // after the dissolve does the base photo flip. A hard src flip
+    // at the peak read as a visible cut on the user's iPhone: at
+    // the 1.5x mobile peak the image is still recognisable, so the
+    // content change was not masked the way it is at the 2.2x
+    // desktop peak — the user reported 'vẫn loạn' even after the
+    // gentler zoom and slower legs on the fresh ?v=3 link. A
+    // stale dissolve (a timer firing after its leg finished) is a
+    // no-op, and a dissolve on a same-photo leg changes nothing.
+    const atPool: FlightState = { current: 1, flight: null, outgoing: null, photo: 1, dissolve: null };
     const flying = flightReducer(atPool, { type: 'advance' });
     expect(flying.photo).toBe(1);
-    const cut = flightReducer(flying, { type: 'cut', legIndex: 0 });
+    expect(flying.dissolve).toBeNull();
+    // The dissolve starts at the pass-through: the incoming shot
+    // is dissolving in, but the base photo is still the pool.
+    const dissolving = flightReducer(flying, { type: 'dissolve', legIndex: 0 });
+    expect(dissolving.dissolve).toBe(2);
+    expect(dissolving.photo).toBe(1);
+    // A dissolve for the wrong leg is ignored.
+    expect(flightReducer(flying, { type: 'dissolve', legIndex: 1 })).toBe(flying);
+    // The cut (after the dissolve) flips the base photo and ends
+    // the dissolve.
+    const cut = flightReducer(dissolving, { type: 'cut', legIndex: 0 });
     expect(cut.photo).toBe(2);
-    expect(cut.flight?.legIndex).toBe(0);
+    expect(cut.dissolve).toBeNull();
     // A cut for the wrong leg is ignored.
-    expect(flightReducer(flying, { type: 'cut', legIndex: 1 })).toBe(flying);
-    expect(flightReducer(cut, { type: 'cut', legIndex: 0 })).toBe(cut);
-    // A cut on a same-photo leg changes nothing (same image).
-    const mid = flightReducer(flying, { type: 'completeLeg' });
+    expect(flightReducer(dissolving, { type: 'cut', legIndex: 1 })).toBe(dissolving);
+    // Completing the leg clears any dissolve.
+    const mid = flightReducer(dissolving, { type: 'completeLeg' });
+    expect(mid.dissolve).toBeNull();
     expect(mid.photo).toBe(2);
-    const sameCut = flightReducer(mid, { type: 'cut', legIndex: 1 });
-    expect(sameCut).toBe(mid);
-    expect(sameCut.photo).toBe(2);
+    // A dissolve on a same-photo leg changes nothing (same image).
+    const sameDissolve = flightReducer(mid, { type: 'dissolve', legIndex: 1 });
+    expect(sameDissolve).toBe(mid);
+    expect(sameDissolve.dissolve).toBeNull();
+  });
+
+  it('the dissolve is short and fits inside the second half of the shortest leg', () => {
+    // The dissolve (~280ms) is long enough to read as a smooth
+    // content change (not a cut) and short enough that it never
+    // lingers as a double-exposure (the long crossfade that
+    // flickered before). It must fit inside the second half of
+    // the shortest leg (the desktop chapter leg: 1600ms * 0.5 =
+    // 800ms), with the reveal still to run after it.
+    expect(DISSOLVE_MS).toBeGreaterThanOrEqual(250);
+    expect(DISSOLVE_MS).toBeLessThanOrEqual(300);
+    expect(DISSOLVE_MS).toBeLessThan(CHAPTER_MS * (1 - CUT_AT));
+    expect(DISSOLVE_MS).toBeLessThan(FLIGHT_MS_MOBILE * (1 - CUT_AT));
   });
 
   it('the fly-in accelerates and the reveal decelerates', () => {
@@ -379,7 +410,7 @@ describe('drone fly-in', () => {
     // living-room shot at the pass-through (the cut, mid-leg), and
     // completing the chapter leg confirms it; completing the room
     // leg lands on it.
-    const atPool: FlightState = { current: 1, flight: null, outgoing: null, photo: 1 };
+    const atPool: FlightState = { current: 1, flight: null, outgoing: null, photo: 1, dissolve: null };
     const flying = flightReducer(atPool, { type: 'advance' });
     expect(flying.photo).toBe(1);
     const mid = flightReducer(flying, { type: 'completeLeg' });
@@ -392,7 +423,7 @@ describe('drone fly-in', () => {
   });
 
   it('back and nav jumps move the photo on landing', () => {
-    const atLiving: FlightState = { current: 3, flight: null, outgoing: null, photo: 3 };
+    const atLiving: FlightState = { current: 3, flight: null, outgoing: null, photo: 3, dissolve: null };
     const back = flightReducer(atLiving, { type: 'back' });
     expect(back.photo).toBe(3);
     const landedBack = flightReducer(back, { type: 'completeLeg' });
@@ -413,7 +444,7 @@ describe('drone fly-in', () => {
     // and leave a leg with no motion ('nhảy loạn xạ' on a phone).
     // Pool → living is different: its second leg shows the same
     // photo, so there is no pass-through there, only a drift.
-    const atLiving: FlightState = { current: 3, flight: null, outgoing: null, photo: 3 };
+    const atLiving: FlightState = { current: 3, flight: null, outgoing: null, photo: 3, dissolve: null };
     const flying = flightReducer(atLiving, { type: 'advance' });
     expect(flying.flight?.shots).toEqual([4, 5]);
     // Leg 0 changes the photo (living-room → hallway).
@@ -421,7 +452,7 @@ describe('drone fly-in', () => {
     // Leg 1 changes the photo again (hallway → suite).
     expect(SCENES[5].img).not.toBe(SCENES[4].img);
     // Pool → living, by contrast: leg 1 is the same photo.
-    const atPool: FlightState = { current: 1, flight: null, outgoing: null, photo: 1 };
+    const atPool: FlightState = { current: 1, flight: null, outgoing: null, photo: 1, dissolve: null };
     const poolFlying = flightReducer(atPool, { type: 'advance' });
     expect(poolFlying.flight?.shots).toEqual([2, 3]);
     expect(SCENES[3].img).toBe(SCENES[2].img);

@@ -11,7 +11,7 @@ import { render, screen, fireEvent, cleanup } from '@testing-library/react';
 import { act } from 'react';
 import App from '../src/App';
 import { reserveHref } from '../src/data/scenes';
-import { CHAPTER_MS, CHAPTER_MS_MOBILE, CUT_AT, FLIGHT_MS, FLIGHT_MS_MOBILE, legMsFor } from '../src/lib/flight';
+import { CHAPTER_MS, CHAPTER_MS_MOBILE, CUT_AT, DISSOLVE_MS, FLIGHT_MS, FLIGHT_MS_MOBILE, legMsFor } from '../src/lib/flight';
 
 function stubMatchMedia() {
   Object.defineProperty(window, 'matchMedia', {
@@ -174,16 +174,33 @@ describe('SARAB app', () => {
     }
   });
 
-  it('the drone flies in, passes through at the peak, and reveals the next room — a single photo, never two', async () => {
+  it('the drone flies in, dissolves through at the peak, and reveals the next room', async () => {
+    // At the pass-through the incoming room DISSOLVES in over the
+    // outgoing one (~280ms) instead of a hard src flip: at the
+    // 1.5x mobile peak the image is still recognisable, so a hard
+    // flip read as a visible cut on the user's iPhone ('vẫn loạn'
+    // even after the gentler zoom and slower legs on the fresh
+    // ?v=3 link). During the dissolve there are two photo layers;
+    // outside it there is one, so no double-exposure can linger.
     vi.useFakeTimers();
     const { container } = render(<App />);
     const stage = container.querySelector('#flight') as HTMLElement;
     const photoImg = () =>
-      container.querySelector('#flight .photo > .photo-img') as HTMLImageElement;
+      container.querySelector(
+        '#flight .photo:not(.photo-dissolve) > .photo-img',
+      ) as HTMLImageElement;
+    const dissolveImg = () =>
+      container.querySelector('#flight .photo-dissolve > .photo-img') as HTMLImageElement | null;
+    const dissolveLayer = () =>
+      container.querySelector('#flight .photo-dissolve') as HTMLElement | null;
+    const scaleOf = (el: HTMLElement): number => {
+      const m = /scale\(([\d.]+)\)/.exec(el.style.transform);
+      return m ? parseFloat(m[1]) : 1;
+    };
 
     // On mount the single photo is the tower.
     expect(photoImg().getAttribute('src')).toContain('hero-tower.webp');
-    // There is only ever one photo element — no reveal element.
+    expect(dissolveLayer()).toBeNull();
     expect(container.querySelectorAll('#flight .photo-img').length).toBe(1);
 
     fireEvent.click(stage);
@@ -191,17 +208,35 @@ describe('SARAB app', () => {
     // flying in deep. There is still only one photo element.
     await waitLeg(legMsFor(1) * CUT_AT - 1);
     expect(photoImg().getAttribute('src')).toContain('hero-tower.webp');
+    expect(dissolveLayer()).toBeNull();
     expect(container.querySelectorAll('#flight .photo-img').length).toBe(1);
-    // At the peak the source flips to the pool — the pass-through.
-    // Still one photo element, and it is fully opaque (no opacity
-    // animation), so the two rooms can never blend into a
-    // double-exposure.
+    // At the peak the dissolve starts: a second photo layer fades
+    // in over the tower, showing the pool. The base is still the
+    // tower — the content change is a morph, not a cut.
     await waitLeg(1);
+    expect(dissolveLayer()).not.toBeNull();
+    expect(dissolveImg()?.getAttribute('src')).toContain('pool-deck.webp');
+    expect(photoImg().getAttribute('src')).toContain('hero-tower.webp');
+    expect(container.querySelectorAll('#flight .photo-img').length).toBe(2);
+    // Mid-dissolve the incoming layer is partly visible (opacity
+    // between 0 and 1), and both layers share the same zoom — they
+    // are the same shot at the same scale, so the morph is clean.
+    await advanceMs(DISSOLVE_MS / 2);
+    const opacity = parseFloat(dissolveLayer()?.style.opacity || '0');
+    expect(opacity).toBeGreaterThan(0);
+    expect(opacity).toBeLessThan(1);
+    expect(scaleOf(dissolveLayer()!)).toBeCloseTo(
+      scaleOf(container.querySelector('#flight .photo:not(.photo-dissolve)') as HTMLElement),
+      1,
+    );
+    // After the dissolve the base flips to the pool and the
+    // dissolve layer unmounts — back to one photo.
+    await waitLeg(DISSOLVE_MS / 2 + 1);
     expect(photoImg().getAttribute('src')).toContain('pool-deck.webp');
+    expect(dissolveLayer()).toBeNull();
     expect(container.querySelectorAll('#flight .photo-img').length).toBe(1);
-    expect((container.querySelector('#flight .photo') as HTMLElement).style.opacity).toBe('');
     // The flight lands on the pool; the single photo is the pool.
-    await waitLeg(legMsFor(1) * (1 - CUT_AT));
+    await waitLeg(legMsFor(1) * (1 - CUT_AT) - DISSOLVE_MS - 1);
     expect(landedScenes(container)).toEqual(['pool']);
     expect(photoImg().getAttribute('src')).toContain('pool-deck.webp');
     expect(container.querySelectorAll('#flight .photo-img').length).toBe(1);
@@ -360,9 +395,12 @@ describe('SARAB app', () => {
     click();
     // 900ms into the 2000ms leg (fly-in is 1000ms): the zoom is
     // running — above 1.2 — but never above the 1.5x mobile peak.
+    // (The scale may already touch the peak by 900ms in the mocked
+    // clock, so ≤ is the bound: the peak is capped at 1.5x, which
+    // is what distinguishes it from the 2.2x desktop peak.)
     await advanceMs(900);
     expect(scaleOf(photo())).toBeGreaterThan(1.2);
-    expect(scaleOf(photo())).toBeLessThan(1.5);
+    expect(scaleOf(photo())).toBeLessThanOrEqual(1.5);
     // The leg is NOT done at the desktop duration (1800ms): the
     // pool has not landed yet.
     await waitLeg(900);
@@ -375,15 +413,25 @@ describe('SARAB app', () => {
     click();
     await advanceMs(900);
     expect(scaleOf(photo())).toBeGreaterThan(1.2);
-    expect(scaleOf(photo())).toBeLessThan(1.5);
+    expect(scaleOf(photo())).toBeLessThanOrEqual(1.5);
     // The pass-through is at the 1000ms midpoint, not at 800ms:
-    // at 900ms the photo is still the pool.
+    // at 900ms the photo is still the pool and no dissolve runs.
     expect(photoImg().getAttribute('src')).toContain('pool-deck.webp');
+    expect(container.querySelector('#flight .photo-dissolve')).toBeNull();
     await waitLeg(200);
+    // At 1100ms the dissolve is running: the living room is fading
+    // in over the pool, but the base photo is still the pool — it
+    // flips only when the dissolve completes (1280ms).
+    expect(
+      container.querySelector('#flight .photo-dissolve > .photo-img')?.getAttribute('src'),
+    ).toContain('living-room.webp');
+    expect(photoImg().getAttribute('src')).toContain('pool-deck.webp');
+    await waitLeg(DISSOLVE_MS);
     expect(photoImg().getAttribute('src')).toContain('living-room.webp');
+    expect(container.querySelector('#flight .photo-dissolve')).toBeNull();
     // The chapter leg completes at 2000ms; the same-photo drift
     // leg (also 2000ms on a phone) then settles onto the living room.
-    await waitLeg(CHAPTER_MS_MOBILE - 1100);
+    await waitLeg(CHAPTER_MS_MOBILE - 1100 - DISSOLVE_MS);
     expect(layerMode(container, 'living')).toBe('incoming');
     await waitLeg(FLIGHT_MS_MOBILE);
     expect(landedScenes(container)).toEqual(['living']);
@@ -391,14 +439,15 @@ describe('SARAB app', () => {
     expect(screen.getByText('The Living Room')).toBeTruthy();
   });
 
-  it('the midpoint swap waits for the incoming photo to decode — no black frame', async () => {
+  it('the midpoint dissolve waits for the incoming photo to decode — no black frame', async () => {
     // Regression test for the black flash on pool → living: the
     // living-room photo was still loading/decoding when the source
     // flipped at the midpoint, so the whole stage went black for a
-    // moment. The leg driver now awaits the decode before flipping
-    // the source. Control decode() with a deferred promise: while
-    // it is pending, the source must NOT flip even past the
-    // midpoint; once it resolves, the swap fires.
+    // moment. The leg driver now awaits the decode before starting
+    // the dissolve. Control decode() with a deferred promise: while
+    // it is pending, the dissolve must NOT start even past the
+    // midpoint; once it resolves, the dissolve fires, and only
+    // after it does the base photo flip.
     vi.useFakeTimers();
     let resolveDecode!: () => void;
     const decodeDeferred = new Promise<void>((resolve) => {
@@ -411,19 +460,38 @@ describe('SARAB app', () => {
       const { container } = render(<App />);
       const stage = container.querySelector('#flight') as HTMLElement;
       const photoImg = () =>
-        container.querySelector('#flight .photo > .photo-img') as HTMLImageElement;
+        container.querySelector(
+          '#flight .photo:not(.photo-dissolve) > .photo-img',
+        ) as HTMLImageElement;
+      const dissolveLayer = () =>
+        container.querySelector('#flight .photo-dissolve') as HTMLElement | null;
+      const dissolveImg = () =>
+        container.querySelector(
+          '#flight .photo-dissolve > .photo-img',
+        ) as HTMLImageElement | null;
       expect(photoImg().getAttribute('src')).toContain('hero-tower.webp');
       fireEvent.click(stage);
       // Past the midpoint (900ms of the 1800ms leg) — but the decode
-      // is still pending, so the source must NOT have flipped yet.
+      // is still pending, so the dissolve must NOT have started and
+      // the base must still be the tower.
       await waitLeg(FLIGHT_MS * CUT_AT + 100);
       expect(photoImg().getAttribute('src')).toContain('hero-tower.webp');
-      // The decode resolves: the swap fires.
+      expect(dissolveLayer()).toBeNull();
+      // The decode resolves: the dissolve starts — the incoming
+      // pool fades in over the tower, but the base is still the
+      // tower until the dissolve completes.
       await act(async () => {
         resolveDecode();
         await vi.advanceTimersByTimeAsync(0);
       });
+      expect(dissolveLayer()).not.toBeNull();
+      expect(dissolveImg()?.getAttribute('src')).toContain('pool-deck.webp');
+      expect(photoImg().getAttribute('src')).toContain('hero-tower.webp');
+      // After the dissolve the base flips to the pool and the
+      // dissolve layer unmounts.
+      await waitLeg(DISSOLVE_MS + 10);
       expect(photoImg().getAttribute('src')).toContain('pool-deck.webp');
+      expect(dissolveLayer()).toBeNull();
       // The leg completes and lands on the pool.
       await waitLeg(FLIGHT_MS);
       expect(landedScenes(container)).toEqual(['pool']);
