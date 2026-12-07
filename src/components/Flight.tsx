@@ -226,33 +226,33 @@ function FlightLayer({ scene, mode, legMs, onNavigate }: LayerProps) {
 const UNIQUE_PHOTOS: string[] = [...new Set(SCENES.map((s) => s.img))];
 
 /**
- * The locked, click-driven camera flight.
- * One fixed full-screen stage, no scrolling: clicking the stage (or
- * a key) flies the camera into the next room like a DRONE. The
- * flight is a timed Motion animation driven by a state machine
- * (see lib/flight.ts); chapter lines are pass-through beats inside
+ * The locked, click-driven camera flight — rewritten from scratch
+ * (2026-12-07). One fixed full-screen stage, no scrolling:
+ * clicking the stage (or a key) flies the camera into the next
+ * room like a DRONE. Chapter lines are pass-through beats inside
  * the flight into a room, and the reserve panel is the final stop.
  *
- * The hand-off is a DRONE fly-in, pass through, reveal — not a
- * cut and not a long crossfade:
- *   - FLY IN: the photo zooms in DEEP (scale 1 → ~2.2 on
- *     desktop, 1.5 on a phone), as if the drone is flying toward
- *     and into the building.
+ * One flight, one speed, one peak: every leg is 1600ms, every
+ * photo-change leg flies in to 1.8x and reveals back to 1. The
+ * photos are 1200×800 (~80–125KB), so the per-frame GPU cost
+ * stays low on a phone — the old 1920×1280 (~500KB) bitmaps
+ * dropped frames on the user's iPhone, which read as chaos
+ * ('loạn y nguyên') on every previous version.
+ *
+ * The hand-off is a DRONE fly-in, pass through, reveal:
+ *   - FLY IN: the photo zooms in (scale 1 → 1.8), as if the drone
+ *     is flying toward and into the building.
  *   - PASS THROUGH: at the peak (the leg's midpoint) the next
  *     room DISSOLVES in over the current one (~280ms): a second
  *     photo layer fades in while both keep zooming, then the base
  *     photo flips to the new room and the dissolve layer unmounts.
- *     At deep zoom on desktop the image is abstract detail, so
- *     the dissolve is barely noticeable — it still reads as
- *     passing through the glass/wall. On a phone the peak is only
- *     1.5x, so the image is still recognisable at the peak and a
- *     hard src flip read as a visible cut ('vẫn loạn' on the
- *     user's iPhone even with the gentler zoom and slower legs);
- *     the short dissolve is what makes the content change smooth
- *     there. Outside the dissolve window there is a single photo,
- *     so no double-exposure can linger — and the dissolve is
- *     short on purpose, never the long crossfade that flickered.
- *   - REVEAL: the next room's photo starts at the same deep zoom
+ *     At 1.8x the image is abstract detail, so the pass-through
+ *     reads as flying through the glass — and the dissolve makes
+ *     the content change smooth even where the image is still
+ *     recognisable. Outside the dissolve window there is a single
+ *     photo, so no double-exposure can linger — and the dissolve
+ *     is short on purpose, never the long crossfade that flickered.
+ *   - REVEAL: the next room's photo starts at the same peak zoom
  *     and zooms OUT to scale 1, revealing the full room — as if
  *     the drone has entered and the camera settles to show the
  *     whole living room / suite.
@@ -260,35 +260,35 @@ const UNIQUE_PHOTOS: string[] = [...new Set(SCENES.map((s) => s.img))];
  * The zoom is driven IMPERATIVELY by animation controls and
  * restarted explicitly at the start of EVERY leg — keyed on the
  * leg (`incoming`), never on `photo` — so the zoom runs
- * continuously through the cut and restarts cleanly at a leg
- * boundary, and so it provably runs at all. (Why imperative: the
- * zoom used to be declarative `animate` / `transition` props on
- * a remounting element, with a per-segment `ease` array in the
+ * continuously through the pass-through and restarts cleanly at
+ * a leg boundary, and so it provably runs at all. (Why imperative:
+ * the zoom used to be declarative `animate` / `transition` props
+ * on a remounting element, with a per-segment `ease` array in the
  * transition. On the user's laptop Chrome the scale NEVER rendered
  * — the photo was never caught above 1.2x across ~7 mid-flight
- * samples, so the midpoint swap was an unmasked hard cut, the
- * 'chập chờn loạn xạ'. The same declarative props DO drive the
- * scale in jsdom, and the overlay (declarative, stable key, single
- * string ease) DOES animate in a real browser, and the -VERSE
- * flights (imperative `animate()`, single ease) DO fly — so the
- * failure is specific to the remount + declarative keyframe path
- * with a nested ease array, which real Chrome's WAAPI path does
- * not apply. The imperative `start()` calls below each pass a
- * SINGLE ease (never a nested array), exactly like -VERSE, and
- * are triggered explicitly per leg, so the zoom does not depend
- * on declarative prop changes that may not fire.)
+ * samples, so the midpoint swap was an unmasked hard cut. The
+ * same declarative props DO drive the scale in jsdom, and the
+ * overlay (declarative, stable key, single string ease) DOES
+ * animate in a real browser, and the -VERSE flights (imperative
+ * `animate()`, single ease) DO fly — so the failure is specific
+ * to the remount + declarative keyframe path with a nested ease
+ * array, which real Chrome's WAAPI path does not apply. The
+ * imperative `start()` calls below each pass a SINGLE ease (never
+ * a nested array), exactly like -VERSE, and are triggered
+ * explicitly per leg, so the zoom does not depend on declarative
+ * prop changes that may not fire.)
  *
  * Two phases, one `start()` call each (each with a single ease):
- *   - Phase 1, at leg start: fly in deep, `[from, peak]` over the
+ *   - Phase 1, at leg start: fly in, `[from, peak]` over the
  *     first half of the leg, with the fly-in ease. `from` is the
  *     LIVE scale (`scaleMV.get()`), so a leg boundary never snaps.
  *   - Phase 2, when the dissolve starts (the incoming shot begins
- *     fading in at the deep-zoom peak): reveal, `[live, 1]` over
- *     the second half, with the reveal ease. It starts from the
- *     live scale, so a dissolve delayed by a decode never snaps
- *     either. The base photo flips to the incoming shot 280ms
- *     later (the cut), but the zoom is driven by the shared scale
- *     motion value, so the flip cannot restart or disturb it.
+ *     fading in at the peak): reveal, `[live, 1]` over the second
+ *     half, with the reveal ease. It starts from the live scale,
+ *     so a dissolve delayed by a decode never snaps either. The
+ *     base photo flips to the incoming shot 280ms later (the cut),
+ *     but the zoom is driven by the shared scale motion value, so
+ *     the flip cannot restart or disturb it.
  * A same-photo leg (chapter → its room) has no dissolve and no
  * reveal: it only drifts a little further in, in one call.
  *
@@ -302,8 +302,7 @@ const UNIQUE_PHOTOS: string[] = [...new Set(SCENES.map((s) => s.img))];
  * The midpoint dissolve is gated on the incoming photo being
  * decoded (see lib/flight.ts): it never starts while the photo is
  * still pending, so the stage never shows a black frame. Every
- * room's photo is decoded up front (see the preload below), and
- * the incoming photo is decoded again when its leg starts, so the
+ * room's photo is decoded up front (see the preload below), so the
  * reveal never waits on a decode and never shows a blank. No photo
  * scale ever drops below 1 while visible, and the photos are
  * oversized 2% in CSS, so the viewport is always covered. Taps
@@ -329,9 +328,10 @@ export default function Flight({ controller }: { controller: FlightController })
   // the leg). The zoom is driven IMPERATIVELY by animation controls
   // and restarted at the start of EVERY leg — keyed on the leg
   // (`incoming`), never on `photo` — so the zoom runs continuously
-  // through the cut and restarts cleanly at a leg boundary, and so
-  // it provably runs at all (see the header comment for why the
-  // declarative form did not render in a real Chrome).
+  // through the pass-through and restarts cleanly at a leg
+  // boundary, and so it provably runs at all (see the header
+  // comment for why the declarative form did not render in a real
+  // Chrome).
   const photoSrc = asset(SCENES[photo].img);
   const samePhoto =
     flying && outgoing !== null && SCENES[incoming].img === SCENES[outgoing].img;
@@ -370,13 +370,12 @@ export default function Flight({ controller }: { controller: FlightController })
   }, [flying, incoming, samePhoto, legMs, scaleKeyframes, photoControls, scaleMV]);
 
   // Phase 2 — reveal. When the dissolve starts (the incoming shot
-  // begins fading in at the deep-zoom peak), zoom out to reveal
-  // the room. Starts from the LIVE scale, so a dissolve delayed by
-  // a decode never snaps. The base photo flips to the incoming
-  // shot 280ms later (the cut), but the zoom is driven by the
-  // shared scale motion value, so the flip cannot restart or
-  // disturb it. A same-photo leg has no dissolve, so there is no
-  // Phase 2 for it.
+  // begins fading in at the peak), zoom out to reveal the room.
+  // Starts from the LIVE scale, so a dissolve delayed by a decode
+  // never snaps. The base photo flips to the incoming shot 280ms
+  // later (the cut), but the zoom is driven by the shared scale
+  // motion value, so the flip cannot restart or disturb it. A
+  // same-photo leg has no dissolve, so there is no Phase 2 for it.
   const prevDissolveRef = useRef(dissolve);
   useEffect(() => {
     const prev = prevDissolveRef.current;
@@ -411,11 +410,11 @@ export default function Flight({ controller }: { controller: FlightController })
   }, [dissolve, dissolveControls]);
 
   // Decode every room photo up front, so a click never waits on a
-  // fresh decode and the midpoint swap never shows a black frame.
-  // (The images are in the DOM — the visible photo plus the preload
-  // strip below — decodePhoto() makes sure the bitmaps are ready.
-  // The leg driver in lib/flight.ts decodes the incoming photo
-  // again when its leg starts, so the swap is gated on it.)
+  // fresh decode and the midpoint dissolve never shows a black
+  // frame. (The images are in the DOM — the visible photo plus the
+  // preload strip below — decodePhoto() makes sure the bitmaps are
+  // ready. The leg driver in lib/flight.ts awaits the decode again
+  // before starting the dissolve, so it is gated on it.)
   useEffect(() => {
     for (const file of UNIQUE_PHOTOS) {
       decodePhoto(asset(file));
