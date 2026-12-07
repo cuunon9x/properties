@@ -5,6 +5,7 @@ import {
   CHAPTER_COPY_AT,
   CUT_AT,
   decodePhoto,
+  DISSOLVE_MS,
   FLIGHT_EASE,
   OPACITY_INCOMING,
   OPACITY_OUTGOING,
@@ -233,16 +234,24 @@ const UNIQUE_PHOTOS: string[] = [...new Set(SCENES.map((s) => s.img))];
  * the flight into a room, and the reserve panel is the final stop.
  *
  * The hand-off is a DRONE fly-in, pass through, reveal — not a
- * cut and not a crossfade:
- *   - FLY IN: the single photo zooms in DEEP (scale 1 → ~2.2),
- *     as if the drone is flying toward and into the building.
- *   - PASS THROUGH: at the peak (the leg's midpoint) the photo's
- *     source flips to the next room. At deep zoom the image is
- *     abstract detail, so the content change is masked — it reads
- *     as passing through the glass/wall, not as a cut. There is
- *     only ever ONE photo element, so a double-exposure is
- *     impossible by construction, and there is no opacity
- *     crossfade (which flickered).
+ * cut and not a long crossfade:
+ *   - FLY IN: the photo zooms in DEEP (scale 1 → ~2.2 on
+ *     desktop, 1.5 on a phone), as if the drone is flying toward
+ *     and into the building.
+ *   - PASS THROUGH: at the peak (the leg's midpoint) the next
+ *     room DISSOLVES in over the current one (~280ms): a second
+ *     photo layer fades in while both keep zooming, then the base
+ *     photo flips to the new room and the dissolve layer unmounts.
+ *     At deep zoom on desktop the image is abstract detail, so
+ *     the dissolve is barely noticeable — it still reads as
+ *     passing through the glass/wall. On a phone the peak is only
+ *     1.5x, so the image is still recognisable at the peak and a
+ *     hard src flip read as a visible cut ('vẫn loạn' on the
+ *     user's iPhone even with the gentler zoom and slower legs);
+ *     the short dissolve is what makes the content change smooth
+ *     there. Outside the dissolve window there is a single photo,
+ *     so no double-exposure can linger — and the dissolve is
+ *     short on purpose, never the long crossfade that flickered.
  *   - REVEAL: the next room's photo starts at the same deep zoom
  *     and zooms OUT to scale 1, revealing the full room — as if
  *     the drone has entered and the camera settles to show the
@@ -273,20 +282,25 @@ const UNIQUE_PHOTOS: string[] = [...new Set(SCENES.map((s) => s.img))];
  *   - Phase 1, at leg start: fly in deep, `[from, peak]` over the
  *     first half of the leg, with the fly-in ease. `from` is the
  *     LIVE scale (`scaleMV.get()`), so a leg boundary never snaps.
- *   - Phase 2, when the cut fires (the photo flips to the incoming
- *     shot): reveal, `[live, 1]` over the second half, with the
- *     reveal ease. It starts from the live scale, so a delayed cut
- *     (waiting on a decode) never snaps either.
- * A same-photo leg (chapter → its room) has no cut and no reveal:
- * it only drifts a little further in, in one call.
+ *   - Phase 2, when the dissolve starts (the incoming shot begins
+ *     fading in at the deep-zoom peak): reveal, `[live, 1]` over
+ *     the second half, with the reveal ease. It starts from the
+ *     live scale, so a dissolve delayed by a decode never snaps
+ *     either. The base photo flips to the incoming shot 280ms
+ *     later (the cut), but the zoom is driven by the shared scale
+ *     motion value, so the flip cannot restart or disturb it.
+ * A same-photo leg (chapter → its room) has no dissolve and no
+ * reveal: it only drifts a little further in, in one call.
  *
  * The photo element is STABLE (no `key` — it never remounts), so
  * the imperative animation is never reset by a re-render. The
  * source flips (the `cut` action) only change the <img> src, which
- * cannot restart or cancel the scale animation.
+ * cannot restart or cancel the scale animation. The dissolve layer
+ * is a second photo element, but it shares the same scale motion
+ * value, so it zooms identically to the base.
  *
- * The midpoint swap is gated on the incoming photo being decoded
- * (see lib/flight.ts): the source never flips while the photo is
+ * The midpoint dissolve is gated on the incoming photo being
+ * decoded (see lib/flight.ts): it never starts while the photo is
  * still pending, so the stage never shows a black frame. Every
  * room's photo is decoded up front (see the preload below), and
  * the incoming photo is decoded again when its leg starts, so the
@@ -296,7 +310,8 @@ const UNIQUE_PHOTOS: string[] = [...new Set(SCENES.map((s) => s.img))];
  * cannot flash a tap highlight (see index.css).
  */
 export default function Flight({ controller }: { controller: FlightController }) {
-  const { current, incoming, outgoing, flying, legMs, scaleKeyframes, photo } = controller;
+  const { current, incoming, outgoing, flying, legMs, scaleKeyframes, photo, dissolve } =
+    controller;
 
   const layers = SCENES.map((_scene, index) => {
     let mode: LayerMode = 'idle';
@@ -354,24 +369,46 @@ export default function Flight({ controller }: { controller: FlightController })
     // the cut untouched.
   }, [flying, incoming, samePhoto, legMs, scaleKeyframes, photoControls, scaleMV]);
 
-  // Phase 2 — reveal. When the cut fires (the photo flips to the
-  // incoming shot at the deep-zoom peak), zoom out to reveal the
-  // room. Starts from the LIVE scale, so a cut delayed by a decode
-  // never snaps. A same-photo leg has no cut, so there is no
+  // Phase 2 — reveal. When the dissolve starts (the incoming shot
+  // begins fading in at the deep-zoom peak), zoom out to reveal
+  // the room. Starts from the LIVE scale, so a dissolve delayed by
+  // a decode never snaps. The base photo flips to the incoming
+  // shot 280ms later (the cut), but the zoom is driven by the
+  // shared scale motion value, so the flip cannot restart or
+  // disturb it. A same-photo leg has no dissolve, so there is no
   // Phase 2 for it.
-  const prevPhotoRef = useRef(photo);
+  const prevDissolveRef = useRef(dissolve);
   useEffect(() => {
-    const prev = prevPhotoRef.current;
-    prevPhotoRef.current = photo;
+    const prev = prevDissolveRef.current;
+    prevDissolveRef.current = dissolve;
     if (!flying || samePhoto) return;
-    if (photo === incoming && prev !== incoming) {
+    if (dissolve !== null && dissolve === incoming && prev !== dissolve) {
       const dur = legMs / 1000;
       photoControls.start(
         { scale: [scaleMV.get(), 1] },
         { duration: dur * (1 - CUT_AT), ease: scaleKeyframes.eases[1] },
       );
     }
-  }, [photo, flying, incoming, samePhoto, legMs, scaleKeyframes, photoControls, scaleMV]);
+  }, [dissolve, flying, incoming, samePhoto, legMs, scaleKeyframes, photoControls, scaleMV]);
+
+  // The dissolve fade-in. When the dissolve layer mounts (the
+  // incoming shot at the pass-through), fade it in over the base
+  // photo over DISSOLVE_MS. Driven IMPERATIVELY, like the zoom:
+  // an explicit start() with a single ease, so it provably runs
+  // (the declarative scale keyframes once failed to render in a
+  // real Chrome). The layer starts at opacity 0 (initial), so if
+  // the fade somehow never ran, the stage would simply fall back
+  // to the old behaviour — the base flipping at the cut — never a
+  // blank. Both photo layers share the scale motion value, so
+  // they zoom identically through the dissolve.
+  const dissolveControls = useAnimationControls();
+  useEffect(() => {
+    if (dissolve === null) return;
+    dissolveControls.start(
+      { opacity: 1 },
+      { duration: DISSOLVE_MS / 1000, ease: 'linear' },
+    );
+  }, [dissolve, dissolveControls]);
 
   // Decode every room photo up front, so a click never waits on a
   // fresh decode and the midpoint swap never shows a black frame.
@@ -401,14 +438,13 @@ export default function Flight({ controller }: { controller: FlightController })
       role="group"
       aria-label="SARAB — click, or press the Right arrow key, to step inside"
     >
-      {/* The single photo — the room the camera is in. STABLE: no
+      {/* The base photo — the room the camera is in. STABLE: no
           `key`, so it never remounts and the imperative zoom is
           never reset by a re-render. The source flips to the next
-          room at the deep-zoom peak (the leg's midpoint), and the
-          scale animation runs through that flip untouched, because
-          it is driven by `photoControls` (see above), not by
-          declarative props. Fully opaque at all times: no opacity
-          animation, so two photos can never blend. */}
+          room at the cut (after the dissolve), and the scale
+          animation runs through that flip untouched, because it
+          is driven by `photoControls` (see above), not by
+          declarative props. Fully opaque at all times. */}
       <motion.div
         className="photo"
         animate={photoControls}
@@ -417,6 +453,28 @@ export default function Flight({ controller }: { controller: FlightController })
       >
         <img className="photo-img" src={photoSrc} alt="" />
       </motion.div>
+
+      {/* The dissolve layer — the incoming room fading in over the
+          base photo at the pass-through. Mounted only while the
+          dissolve runs (~280ms). It shares the base photo's scale
+          motion value, so both photos zoom identically, and its
+          opacity animates 0 → 1 (see above). It paints above the
+          base because it comes later in the DOM (both z-index 0),
+          and below the overlay layers (z-index 1/3). When the
+          dissolve completes the base flips to this same shot and
+          this layer unmounts — no visual change, because the base
+          then shows the same image at the same scale. */}
+      {dissolve !== null && (
+        <motion.div
+          className="photo photo-dissolve"
+          animate={dissolveControls}
+          initial={{ opacity: 0 }}
+          style={{ scale: scaleMV, willChange: 'transform, opacity' }}
+          aria-hidden="true"
+        >
+          <img className="photo-img" src={asset(SCENES[dissolve].img)} alt="" />
+        </motion.div>
+      )}
 
       {layers.map(({ index, mode }) => (
         <FlightLayer
