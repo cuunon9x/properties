@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import { motion, useAnimationControls, useMotionValue, type Transition } from 'motion/react';
 import { asset } from '../lib/assets';
 import {
+  CHAPTER_COPY_AT,
   CUT_AT,
   decodePhoto,
   FLIGHT_EASE,
@@ -66,10 +67,15 @@ function FlightLayer({ scene, mode, legMs, onNavigate }: LayerProps) {
           };
 
   // Copy: the room's headline rises in late, after the
-  // pass-through, as the reveal settles; a chapter line is the
-  // focus, so it comes in as the camera passes through. Outgoing
-  // copy gets out of the way fast. Idle copy stays hidden, so it
-  // is not already visible when the layer fades in.
+  // pass-through, as the reveal settles. A chapter line is the
+  // focus, but it fades in AFTER the pass-through
+  // (CHAPTER_COPY_AT, well past CUT_AT) — never at the swap
+  // instant — so the text fade does not compete with the photo
+  // zoom and the swap for the frame budget; the photo animation
+  // has the frame to itself during the fly-in and the swap, and
+  // the line appears during the reveal. Outgoing copy gets out of
+  // the way fast. Idle copy stays hidden, so it is not already
+  // visible when the layer fades in.
   const copyInitial = { opacity: 0, y: isChapter ? 20 : 28 };
   const copyAnimate =
     mode === 'outgoing'
@@ -83,7 +89,7 @@ function FlightLayer({ scene, mode, legMs, onNavigate }: LayerProps) {
       : mode === 'idle'
         ? { duration: 0 }
         : {
-            delay: mode === 'incoming' ? (isChapter ? 0.55 : 0.7) * dur : 0.25,
+            delay: mode === 'incoming' ? (isChapter ? CHAPTER_COPY_AT : 0.7) * dur : 0.25,
             duration: 0.5,
             ease: 'easeOut',
           };
