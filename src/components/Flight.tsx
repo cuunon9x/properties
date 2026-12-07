@@ -1,11 +1,9 @@
-import { useEffect, useRef } from 'react';
-import { motion, useAnimationControls, useMotionValue, type Transition } from 'motion/react';
+import { useEffect } from 'react';
+import { motion, type Transition } from 'motion/react';
 import { asset } from '../lib/assets';
 import {
   CHAPTER_COPY_AT,
-  CUT_AT,
   decodePhoto,
-  DISSOLVE_MS,
   FLIGHT_EASE,
   OPACITY_INCOMING,
   OPACITY_OUTGOING,
@@ -227,10 +225,11 @@ const UNIQUE_PHOTOS: string[] = [...new Set(SCENES.map((s) => s.img))];
 
 /**
  * The locked, click-driven camera flight — rewritten from scratch
- * (2026-12-07). One fixed full-screen stage, no scrolling:
- * clicking the stage (or a key) flies the camera into the next
- * room like a DRONE. Chapter lines are pass-through beats inside
- * the flight into a room, and the reserve panel is the final stop.
+ * a second time (2026-12-07). One fixed full-screen stage, no
+ * scrolling: clicking the stage (or a key) flies the camera into
+ * the next room like a DRONE. Chapter lines are pass-through beats
+ * inside the flight into a room, and the reserve panel is the
+ * final stop.
  *
  * One flight, one speed, one peak: every leg is 1600ms, every
  * photo-change leg flies in to 1.8x and reveals back to 1. The
@@ -257,47 +256,38 @@ const UNIQUE_PHOTOS: string[] = [...new Set(SCENES.map((s) => s.img))];
  *     the drone has entered and the camera settles to show the
  *     whole living room / suite.
  *
- * The zoom is driven IMPERATIVELY by animation controls and
- * restarted explicitly at the start of EVERY leg — keyed on the
- * leg (`incoming`), never on `photo` — so the zoom runs
- * continuously through the pass-through and restarts cleanly at
- * a leg boundary, and so it provably runs at all. (Why imperative:
- * the zoom used to be declarative `animate` / `transition` props
- * on a remounting element, with a per-segment `ease` array in the
- * transition. On the user's laptop Chrome the scale NEVER rendered
- * — the photo was never caught above 1.2x across ~7 mid-flight
- * samples, so the midpoint swap was an unmasked hard cut. The
- * same declarative props DO drive the scale in jsdom, and the
- * overlay (declarative, stable key, single string ease) DOES
- * animate in a real browser, and the -VERSE flights (imperative
- * `animate()`, single ease) DO fly — so the failure is specific
- * to the remount + declarative keyframe path with a nested ease
- * array, which real Chrome's WAAPI path does not apply. The
- * imperative `start()` calls below each pass a SINGLE ease (never
- * a nested array), exactly like -VERSE, and are triggered
- * explicitly per leg, so the zoom does not depend on declarative
- * prop changes that may not fire.)
- *
- * Two phases, one `start()` call each (each with a single ease):
- *   - Phase 1, at leg start: fly in, `[from, peak]` over the
- *     first half of the leg, with the fly-in ease. `from` is the
- *     LIVE scale (`scaleMV.get()`), so a leg boundary never snaps.
- *   - Phase 2, when the dissolve starts (the incoming shot begins
- *     fading in at the peak): reveal, `[live, 1]` over the second
- *     half, with the reveal ease. It starts from the live scale,
- *     so a dissolve delayed by a decode never snaps either. The
- *     base photo flips to the incoming shot 280ms later (the cut),
- *     but the zoom is driven by the shared scale motion value, so
- *     the flip cannot restart or disturb it.
- * A same-photo leg (chapter → its room) has no dissolve and no
- * reveal: it only drifts a little further in, in one call.
+ * WHY THIS REWRITE: the previous version drove the zoom with
+ * `useAnimationControls` (a Phase 1 `start()` and a Phase 2
+ * `start()` fired by React effects) plus a separate async leg
+ * driver (another effect) that dispatched dissolve / cut /
+ * completeLeg on timers. The two halves communicated only through
+ * React state, so after the first leg the controls or the driver
+ * could be left in a state where the next leg never started
+ * properly — and on the user's iPhone that is exactly what
+ * happened: 'click lần 1 ổn click lần 2-3 fail' (click 1 flies,
+ * clicks 2–3 fail). This version has ONE mechanism instead of
+ * two: the flight is a single self-contained async sequence, run
+ * directly by the click handler (see `runPlan` in lib/flight.ts).
+ * It calls Motion's standalone `animate()` fresh for every phase
+ * and awaits each one — fly in → decode-gated dissolve (+ reveal
+ * starting) → cut → reveal → complete leg — so every leg runs to
+ * completion and the next leg starts from a clean state. There is
+ * no controls object and no driver effect left to get stuck.
+ * Each `animate()` passes a SINGLE ease (never a nested ease
+ * array) and starts from the LIVE scale, exactly like the -VERSE
+ * flights, which provably render in a real browser. (The zoom was
+ * once declarative keyframes on a remounting element with a
+ * nested ease array, and real Chrome's WAAPI path never applied
+ * it — the photo was never caught above 1.2x, so the swap was an
+ * unmasked hard cut.)
  *
  * The photo element is STABLE (no `key` — it never remounts), so
- * the imperative animation is never reset by a re-render. The
- * source flips (the `cut` action) only change the <img> src, which
- * cannot restart or cancel the scale animation. The dissolve layer
- * is a second photo element, but it shares the same scale motion
- * value, so it zooms identically to the base.
+ * the zoom is never reset by a re-render. The source flips (the
+ * `cut` action) only change the <img> src, which cannot restart
+ * or disturb the scale animation. The dissolve layer is a second
+ * photo element, but it shares the same scale motion value, so it
+ * zooms identically to the base. The dissolve layer's opacity is
+ * bound to its own motion value, driven by the same sequence.
  *
  * The midpoint dissolve is gated on the incoming photo being
  * decoded (see lib/flight.ts): it never starts while the photo is
@@ -309,7 +299,7 @@ const UNIQUE_PHOTOS: string[] = [...new Set(SCENES.map((s) => s.img))];
  * cannot flash a tap highlight (see index.css).
  */
 export default function Flight({ controller }: { controller: FlightController }) {
-  const { current, incoming, outgoing, flying, legMs, scaleKeyframes, photo, dissolve } =
+  const { current, incoming, outgoing, flying, legMs, photo, dissolve, scaleMV, dissolveMV } =
     controller;
 
   const layers = SCENES.map((_scene, index) => {
@@ -325,96 +315,20 @@ export default function Flight({ controller }: { controller: FlightController })
 
   // The single visible photo. Its source is driven by the state
   // machine's `photo` field (flipped by the cut at the midpoint of
-  // the leg). The zoom is driven IMPERATIVELY by animation controls
-  // and restarted at the start of EVERY leg — keyed on the leg
-  // (`incoming`), never on `photo` — so the zoom runs continuously
-  // through the pass-through and restarts cleanly at a leg
-  // boundary, and so it provably runs at all (see the header
-  // comment for why the declarative form did not render in a real
-  // Chrome).
+  // the leg). Its scale is driven by the flight sequence in
+  // lib/flight.ts: standalone `animate()` calls on `scaleMV`,
+  // awaited phase by phase — no animation controls, no effect
+  // restarting the zoom. The element binds the motion value in
+  // its style, so the scale updates as the sequence runs, and the
+  // source flip cannot restart or cancel it.
   const photoSrc = asset(SCENES[photo].img);
-  const samePhoto =
-    flying && outgoing !== null && SCENES[incoming].img === SCENES[outgoing].img;
-  const scaleMV = useMotionValue(1);
-  const photoControls = useAnimationControls();
-
-  // Phase 1 — fly in (or drift). Restarted explicitly at the start
-  // of EVERY leg. Each `start()` passes a SINGLE ease (never a
-  // nested ease array): the fly-in ease for a photo-change leg, the
-  // drift ease for a same-photo leg. Starts from the LIVE scale, so
-  // a leg boundary never snaps even if the timers drift.
-  // When landed, settle gently to scale 1.
-  useEffect(() => {
-    if (!flying) {
-      photoControls.start({ scale: 1 }, { duration: 0.8, ease: 'easeOut' });
-      return;
-    }
-    const dur = legMs / 1000;
-    const from = scaleMV.get();
-    const peak = scaleKeyframes.values[1];
-    if (samePhoto) {
-      photoControls.start(
-        { scale: [from, peak] },
-        { duration: dur, ease: scaleKeyframes.eases[0] },
-      );
-    } else {
-      photoControls.start(
-        { scale: [from, peak] },
-        { duration: dur * CUT_AT, ease: scaleKeyframes.eases[0] },
-      );
-    }
-    // The zoom restarts when the LEG changes (`incoming`) or the
-    // flight starts/lands (`flying`) — never at the cut, which
-    // only flips `photo` (the source). So the zoom runs through
-    // the cut untouched.
-  }, [flying, incoming, samePhoto, legMs, scaleKeyframes, photoControls, scaleMV]);
-
-  // Phase 2 — reveal. When the dissolve starts (the incoming shot
-  // begins fading in at the peak), zoom out to reveal the room.
-  // Starts from the LIVE scale, so a dissolve delayed by a decode
-  // never snaps. The base photo flips to the incoming shot 280ms
-  // later (the cut), but the zoom is driven by the shared scale
-  // motion value, so the flip cannot restart or disturb it. A
-  // same-photo leg has no dissolve, so there is no Phase 2 for it.
-  const prevDissolveRef = useRef(dissolve);
-  useEffect(() => {
-    const prev = prevDissolveRef.current;
-    prevDissolveRef.current = dissolve;
-    if (!flying || samePhoto) return;
-    if (dissolve !== null && dissolve === incoming && prev !== dissolve) {
-      const dur = legMs / 1000;
-      photoControls.start(
-        { scale: [scaleMV.get(), 1] },
-        { duration: dur * (1 - CUT_AT), ease: scaleKeyframes.eases[1] },
-      );
-    }
-  }, [dissolve, flying, incoming, samePhoto, legMs, scaleKeyframes, photoControls, scaleMV]);
-
-  // The dissolve fade-in. When the dissolve layer mounts (the
-  // incoming shot at the pass-through), fade it in over the base
-  // photo over DISSOLVE_MS. Driven IMPERATIVELY, like the zoom:
-  // an explicit start() with a single ease, so it provably runs
-  // (the declarative scale keyframes once failed to render in a
-  // real Chrome). The layer starts at opacity 0 (initial), so if
-  // the fade somehow never ran, the stage would simply fall back
-  // to the old behaviour — the base flipping at the cut — never a
-  // blank. Both photo layers share the scale motion value, so
-  // they zoom identically through the dissolve.
-  const dissolveControls = useAnimationControls();
-  useEffect(() => {
-    if (dissolve === null) return;
-    dissolveControls.start(
-      { opacity: 1 },
-      { duration: DISSOLVE_MS / 1000, ease: 'linear' },
-    );
-  }, [dissolve, dissolveControls]);
 
   // Decode every room photo up front, so a click never waits on a
   // fresh decode and the midpoint dissolve never shows a black
   // frame. (The images are in the DOM — the visible photo plus the
   // preload strip below — decodePhoto() makes sure the bitmaps are
-  // ready. The leg driver in lib/flight.ts awaits the decode again
-  // before starting the dissolve, so it is gated on it.)
+  // ready. The flight sequence awaits the decode again before
+  // starting the dissolve, so it is gated on it.)
   useEffect(() => {
     for (const file of UNIQUE_PHOTOS) {
       decodePhoto(asset(file));
@@ -438,15 +352,15 @@ export default function Flight({ controller }: { controller: FlightController })
       aria-label="SARAB — click, or press the Right arrow key, to step inside"
     >
       {/* The base photo — the room the camera is in. STABLE: no
-          `key`, so it never remounts and the imperative zoom is
-          never reset by a re-render. The source flips to the next
-          room at the cut (after the dissolve), and the scale
-          animation runs through that flip untouched, because it
-          is driven by `photoControls` (see above), not by
-          declarative props. Fully opaque at all times. */}
+          `key`, so it never remounts and the zoom is never reset by
+          a re-render. The source flips to the next room at the cut
+          (after the dissolve), and the scale animation runs through
+          that flip untouched, because it is driven by the flight
+          sequence on `scaleMV` (see lib/flight.ts), not by
+          declarative props or animation controls. Fully opaque at
+          all times. */}
       <motion.div
         className="photo"
-        animate={photoControls}
         style={{ scale: scaleMV, willChange: 'transform' }}
         aria-hidden="true"
       >
@@ -457,18 +371,20 @@ export default function Flight({ controller }: { controller: FlightController })
           base photo at the pass-through. Mounted only while the
           dissolve runs (~280ms). It shares the base photo's scale
           motion value, so both photos zoom identically, and its
-          opacity animates 0 → 1 (see above). It paints above the
-          base because it comes later in the DOM (both z-index 0),
-          and below the overlay layers (z-index 1/3). When the
-          dissolve completes the base flips to this same shot and
-          this layer unmounts — no visual change, because the base
-          then shows the same image at the same scale. */}
+          opacity is bound to `dissolveMV`, which the flight
+          sequence animates 0 → 1 (it starts at 0, so the layer
+          mounts invisible — `initial` is belt and braces). It
+          paints above the base because it comes later in the DOM
+          (both z-index 0), and below the overlay layers (z-index
+          1/3). When the dissolve completes the base flips to this
+          same shot and this layer unmounts — no visual change,
+          because the base then shows the same image at the same
+          scale. */}
       {dissolve !== null && (
         <motion.div
           className="photo photo-dissolve"
-          animate={dissolveControls}
           initial={{ opacity: 0 }}
-          style={{ scale: scaleMV, willChange: 'transform, opacity' }}
+          style={{ scale: scaleMV, opacity: dissolveMV, willChange: 'transform, opacity' }}
           aria-hidden="true"
         >
           <img className="photo-img" src={asset(SCENES[dissolve].img)} alt="" />
