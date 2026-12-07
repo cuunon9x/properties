@@ -55,7 +55,13 @@ export const SCENES: Scene[] = [
   {
     id: 'further-in',
     kind: 'chapter',
-    img: 'hallway.webp',
+    // The pass-through shows the SUITE photo, not a hallway: the
+    // old dark hallway sat on screen for ~2s between two bright
+    // rooms and read as a black flash on the user's iPhone. Like
+    // 'step-inside' (which shares the living-room photo), this
+    // chapter shares its destination room's photo, so the flight
+    // flies straight from the living room into the suite.
+    img: 'master-suite.webp',
     title: 'Further in.',
   },
   {
