@@ -8,62 +8,60 @@
 // links jump directly to a stop. A flight in progress ignores extra
 // clicks, so rapid clicking cannot queue up broken states.
 //
-// Smoothness: the flight is a TIMED Motion animation (never
-// scroll-linked). The hand-off is a DRONE fly-in, pass through,
-// reveal — no opacity crossfade between photos, and no hard cut
-// that reads as a jump:
-//   - FLY IN (first half): the current photo zooms in DEEP
-//     (scale 1 → ~2.2), as if the drone is flying toward and into
-//     the building. A shallow zoom (1.25) reads as a slideshow;
-//     a deep zoom reads as a drone.
-//   - PASS THROUGH (at the peak, the midpoint): the photo swaps
-//     to the next room through a SHORT dissolve (~280ms): the
-//     incoming room fades in over the outgoing room while both
-//     keep zooming. At deep zoom on desktop (2.2x) the image is
-//     abstract detail, so the dissolve is barely noticeable —
-//     the swap still reads as passing through the glass/wall.
-//     On a phone the peak is only 1.5x, so the image is still
-//     recognisable at the peak and a hard src flip reads as a
-//     visible cut — the user reported 'vẫn loạn' on their iPhone
-//     even after the gentler zoom (1.5x) and slower legs (2000ms)
-//     on the fresh ?v=3 link, so the swap itself was the problem,
-//     not the zoom. The dissolve is what makes the content change
-//     smooth there. It is short on purpose: a long crossfade (the
-//     old approach) lingered as a muddy double-exposure; 280ms
-//     is a smooth morph, not a blend. Outside the dissolve window
-//     there is only one photo, so no double-exposure can linger.
-//   - REVEAL (second half): the next room's photo starts at the
-//     same deep zoom and zooms OUT to scale 1, revealing the full
-//     room — as if the drone has entered and the camera settles
-//     to show the whole living room / suite.
-//   - The zoom runs continuously through the whole flight and
-//     across leg boundaries: the photo element is keyed by the
-//     leg's shot, so it remounts (fresh, scale 1) at every leg
-//     boundary, and the scale keyframes are memoised on the leg —
-//     never on the photo — so the re-render that flips the source
-//     at the peak cannot restart the zoom.
-//   - Back flights are the reverse: a shallower pass-through
-//     (the drone ducks back through the doorway it entered) and
-//     a gentle settle on the previous room.
-// The overlay (scrim + copy) still dissolves — it is a tint and
-// text, not a photo — with a no-dip crossfade, so the text never
-// dims the frame. There is no blur filter anywhere, so the flight
-// stays crisp.
+// This is a FROM-SCRATCH rewrite (2026-12-07). The old flight
+// accumulated fixes — mobile/desktop branches, chapter-specific
+// timings, a gentler mobile peak, a dissolve bolted on — and the
+// user still reported 'loạn y nguyên' on their iPhone on every
+// version. Two root causes remained, so the rewrite fixes both:
+//   1. The photos were too heavy for a phone GPU: 1920×1280,
+//      ~500KB each. Scaling a bitmap that large in real time
+//      drops frames on an iPhone, which reads as chaos no matter
+//      how clean the code is. The photos are now 1200×800
+//      (~80–125KB each) — plenty for a 390px phone and a 1920px
+//      desktop, and far lighter per frame.
+//   2. The room change (swap) was visible as a cut. The rewrite
+//      makes the swap a short dissolve at the pass-through, built
+//      into the design from the start — not a patch.
 //
-// On a phone (max-width: 900px) the flight is gentler: a
-// shallower peak (1.5x forward, 1.3x back) and slower legs
-// (2000ms). On a portrait phone the landscape photo is cropped
-// to a narrow vertical slice, so a deep zoom is both more intense
-// and heavier on the GPU — dropped frames that read as chaos on
-// the user's iPhone. Desktop keeps the deep 2.2x / 1.6x peaks and
-// the 1800ms / 1600ms legs. See FLIGHT_MS_MOBILE,
-// CHAPTER_MS_MOBILE, DRONE_PEAK_MOBILE, DRONE_PEAK_BACK_MOBILE.
+// One flight, one speed, one peak:
+//   - Every leg lasts LEG_MS (1600ms). Rooms and chapters alike.
+//   - Every photo-change leg flies in to PEAK (1.8x) and reveals
+//     back to 1. At 1.8x the image is abstract detail at the peak,
+//     so the pass-through reads as flying through the glass — and
+//     with the lighter photos the per-frame GPU cost stays low.
+//   - FLY IN (first half): scale 1 → 1.8, ease-in, so the camera
+//     picks up speed as it approaches the building.
+//   - PASS THROUGH (at the peak, the midpoint): the next room
+//     DISSOLVES in over the current one (~280ms): a second photo
+//     layer fades in while both keep zooming. The dissolve is
+//     short on purpose — a long crossfade lingered as a muddy
+//     double-exposure. Outside the dissolve window there is one
+//     photo, so no double-exposure can linger. The dissolve is
+//     gated on the incoming photo being decoded, so it never
+//     starts on a photo that is not ready.
+//   - REVEAL (second half): the next room zooms out 1.8 → 1,
+//     ease-out, so the drone slows as it arrives and the room is
+//     revealed gently.
+//   - A same-photo leg (chapter → its room) only drifts a little
+//     further in — the photo is already the right one.
+// The zoom runs IMPERATIVELY (animation controls + a motion
+// value), restarted explicitly at the start of every leg, each
+// phase with a SINGLE ease — the pattern the -VERSE flights use,
+// which provably renders in a real browser. (The zoom was once
+// declarative keyframes on a remounting element with a nested
+// ease array, and real Chrome's WAAPI path never applied it —
+// the photo was never caught above 1.2x, so the swap was an
+// unmasked hard cut.)
+// The overlay (scrim + copy) dissolves with a no-dip crossfade —
+// it is a tint and text, not a photo — so the text never dims the
+// frame. There is no blur filter anywhere, so the flight stays
+// crisp.
 
 import { useCallback, useEffect, useMemo, useReducer, useState } from 'react';
 import { SCENES, sceneById } from '../data/scenes';
 import { asset } from './assets';
 
-/** Promise-based setTimeout, for the async leg driver. */
+/** Promise-based setTimeout, for the leg driver. */
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => {
     window.setTimeout(resolve, ms);
@@ -74,9 +72,8 @@ function sleep(ms: number): Promise<void> {
  * Decode the photo at `url` (a full asset URL, as the <img> src).
  * Resolves when the bitmap is ready. Never rejects: a failed decode
  * (or a browser without decode(), like jsdom) resolves immediately,
- * so awaiting it can never hang the flight — the caller proceeds
- * and the browser decodes on demand. Each call is independent (a
- * fresh Image), so a test can stub decode() freely.
+ * so awaiting it can never hang the flight. Each call is independent
+ * (a fresh Image), so a test can stub decode() freely.
  */
 export function decodePhoto(url: string): Promise<void> {
   return new Promise<void>((resolve) => {
@@ -97,140 +94,64 @@ export function decodePhoto(url: string): Promise<void> {
   });
 }
 
-/** One timed drone flight into a room. Slightly longer than the
-    old 1600ms, for a cinematic drone feel. */
-export const FLIGHT_MS = 1800;
+/** One leg, every leg: 1600ms. Rooms and chapters alike — no
+    special timing, so the flight has one steady rhythm. */
+export const LEG_MS = 1600;
+
+/** The pass-through point: the fraction of the leg at which the
+    photo is at its peak and the next room dissolves in. */
+export const CUT_AT = 0.5;
+
 /**
- * A chapter beat ('Step inside.', 'Further in.') is a
- * pass-through leg, not a room — but it is NOT short. It used to
- * be 1000ms, which squeezed the deep zoom (1 → 2.2) and the
- * reveal (2.2 → 1) into 500ms halves: a rapid flick that read as
- * chaos ('loạn xạ lúc vào step') on the user's phone, and the
- * cloud verification could never catch a frame above 1.5x on the
- * pool → living chapter leg. At 1600ms the fly-in and the reveal
- * each have 800ms, so the drone move reads as slow and smooth.
- * It stays shorter than a room leg (a chapter is a doorway, not
- * a destination).
+ * The pass-through dissolve: how long the incoming photo fades in
+ * over the outgoing photo at the peak. ~280ms — long enough to read
+ * as a smooth content change (not a cut) and short enough that it
+ * never lingers as a muddy double-exposure. It fits inside the
+ * second half of the leg (1600ms * 0.5 = 800ms) with the reveal
+ * still to run after it. Gated on the incoming photo being decoded,
+ * so it never starts on a photo that is not ready — no black or
+ * empty frame.
  */
-export const CHAPTER_MS = 1600;
+export const DISSOLVE_MS = 280;
+
 /**
- * On a phone the legs are slower still: 2000ms for every leg.
- * On a portrait phone the 1920×1280 landscape photo is cropped
- * to a narrow vertical slice, so a deep zoom is both more intense
- * (the visible slice narrows fast) and heavier on the GPU (a large
- * bitmap scaled in real time), and the user still reported the
- * 'Step inside.' leg as chaotic ('vẫn loạn nguyên, chưa fix bất
- * kể gì') after the desktop chapter leg was fixed and verified.
- * A slower leg gives each frame more time and makes the whole
- * move read as unhurried, not as a flick. Desktop is unchanged.
+ * The drone's peak: how far the camera flies in before passing
+ * through. 1.8x — deep enough that the image is abstract detail
+ * at the peak (the pass-through reads as flying through the
+ * glass), light enough for a phone GPU now that the photos are
+ * 1200×800. One peak for every screen and every direction: no
+ * mobile/desktop branching, no shallower back peak.
  */
-export const FLIGHT_MS_MOBILE = 2000;
-export const CHAPTER_MS_MOBILE = 2000;
+export const PEAK = 1.8;
+
+/** Same-photo leg (chapter → its room): the photo is already
+    there, so it only drifts a little further in. */
+export const ZOOM_SAME_PHOTO = 1.06;
 
 /** The -VERSE flight ease: fast out, long soft settle. Kept for
     the reserve panel and copy; the PHOTO uses the drone eases. */
 export const FLIGHT_EASE: [number, number, number, number] = [0.19, 1, 0.22, 1];
 
-/**
- * The drone fly-in ease: an accelerating ease-in, so the camera
- * picks up speed as it approaches the building — a drone
- * accelerating toward its target, not a slideshow zoom.
- */
-export const DRONE_IN_EASE: [number, number, number, number] = [0.42, 0, 1, 1];
+/** The drone fly-in ease: an accelerating ease-in, so the camera
+    picks up speed as it approaches the building. */
+export const IN_EASE: [number, number, number, number] = [0.42, 0, 1, 1];
 
-/**
- * The drone reveal ease: a decelerating ease-out (the -VERSE
- * ease), so the drone slows as it arrives and the room is
- * revealed gently.
- */
-export const DRONE_OUT_EASE: [number, number, number, number] = [0.19, 1, 0.22, 1];
+/** The drone reveal ease: a decelerating ease-out, so the drone
+    slows as it arrives and the room is revealed gently. */
+export const OUT_EASE: [number, number, number, number] = [0.19, 1, 0.22, 1];
 
-/**
- * The chapter reveal ease: a gentle symmetric ease-in-out for
- * the zoom-out on a chapter leg ('Step inside.', 'Further in.').
- * The room-leg reveal ease above is a strong ease-out that
- * collapses most of the zoom-out into the first ~150ms after the
- * cut — on a phone the room snaps nearly to full frame, which
- * reads as a cut even when the zoom ran. The chapter reveal
- * spreads the zoom-out evenly over the whole reveal, so the room
- * opens over ~400ms and reads as a slow drone settle, not a snap.
- */
-export const CHAPTER_OUT_EASE: [number, number, number, number] = [0.65, 0, 0.35, 1];
+/** The same-photo drift ease: a gentle symmetric ease-in-out. */
+export const DRIFT_EASE: [number, number, number, number] = [0.65, 0, 0.35, 1];
 
 /**
  * The chapter line ('Step inside.', 'Further in.') fades in this
- * far into its leg (fraction 0–1). It must start AFTER the
- * pass-through (CUT_AT), so the text fade never competes with the
- * photo zoom and the swap for the frame budget at the same
- * instant — the photo animation has the frame to itself during
- * the fly-in and the swap, and the line appears during the
- * reveal, not at the cut. (The old 0.55 started 50ms after the
- * swap on a 1000ms leg — essentially at the same instant — which
- * read as chaos on a phone.)
+ * far into its leg (fraction 0–1). It starts AFTER the
+ * pass-through, so the text fade never competes with the photo
+ * zoom and the swap at the same instant — the photo animation has
+ * the frame to itself during the fly-in and the swap, and the line
+ * appears during the reveal.
  */
 export const CHAPTER_COPY_AT = 0.65;
-
-/**
- * The same-photo drift ease: a gentle symmetric ease-in-out for
- * a leg that shows the same photo (chapter → its room), where
- * the photo only drifts a little further in.
- */
-export const DRONE_DRIFT_EASE: [number, number, number, number] = [0.65, 0, 0.35, 1];
-
-/**
- * The drone's deep-zoom peak: how far the camera flies into the
- * building before passing through. A shallow zoom (1.25) reads
- * as a slideshow; ~2.2 reads as a drone. At the peak the image
- * is abstract detail, which masks the swap — and the softness
- * there is a help, not a flaw.
- */
-export const DRONE_PEAK_DESKTOP = 2.2;
-/**
- * Much shallower on a phone: 1.5x. On a portrait phone the
- * landscape photo is cropped to a narrow vertical slice, so a
- * 2.0x zoom both narrows the visible slice to a sliver (the room
- * reads as an unrecognisable smear at the peak) and costs the
- * GPU far more per frame (a large bitmap scaled in real time) —
- * dropped frames that read as chaos ('loạn') on the user's
- * iPhone. At 1.5x the peak stays recognisable detail and the
- * per-frame cost stays low, so the flight stays smooth.
- */
-export const DRONE_PEAK_MOBILE = 1.5;
-/** Back flights are a shallower pass-through: the drone ducks
-    back through the doorway it entered, rather than plunging
-    deep again. */
-export const DRONE_PEAK_BACK = 1.6;
-/** Shallower still on a phone, for the same reason as the
-    forward mobile peak: 1.3x. */
-export const DRONE_PEAK_BACK_MOBILE = 1.3;
-
-/**
- * The pass-through point: the fraction of the leg at which the
- * photo is at its deep-zoom peak and swaps to the next room.
- * The scale keyframes put their peak here too, so the swap and
- * the peak coincide — the content change happens exactly when
- * the image is most abstract.
- */
-export const CUT_AT = 0.5;
-
-/**
- * The pass-through dissolve: how long the incoming photo fades in
- * over the outgoing photo at the deep-zoom peak. ~280ms — long
- * enough to read as a smooth content change (not a cut) and short
- * enough that it never lingers as a muddy double-exposure (the
- * long crossfade that flickered before). It must fit inside the
- * second half of the shortest leg (the desktop chapter leg:
- * 1600ms * (1 - CUT_AT) = 800ms), with the reveal still to run
- * after it. The dissolve is gated on the incoming photo being
- * decoded (see the leg driver), so it never starts on a photo
- * that is not ready — no black or empty frame.
- */
-export const DISSOLVE_MS = 280;
-
-/** Same-photo leg (chapter → its room): the photo is already
-    there, so it only drifts a little further in instead of
-    flying in deep. */
-export const ZOOM_SAME_PHOTO = 1.06;
 
 /** Linear interpolation of a keyframed value at leg progress `t`
     (0–1). The easing only reshapes the curve, not the endpoints. */
@@ -251,10 +172,8 @@ export function keyframeValueAt(values: number[], times: number[], t: number): n
  * photo). A no-dip crossfade: the incoming overlay is fully
  * opaque before the outgoing leaves, so the frame never dims.
  * The PHOTO has its own short dissolve at the pass-through (see
- * DISSOLVE_MS): the incoming photo fades in over the outgoing
- * one for ~280ms, then the base flips and the dissolve layer
- * unmounts. Outside that window there is a single photo, so no
- * double-exposure can linger.
+ * DISSOLVE_MS). Outside that window there is a single photo, so
+ * no double-exposure can linger.
  */
 export const OPACITY_INCOMING: { values: number[]; times: number[] } = {
   values: [0, 0, 1],
@@ -296,37 +215,20 @@ export interface DroneScale {
 
 /**
  * The drone's scale keyframes for one leg. A photo-change leg
- * flies in deep (1 → peak), passes through at the peak, and
- * reveals by zooming out (peak → 1); the swap happens at
- * CUT_AT, exactly where the scale peaks. A same-photo leg
- * (chapter → its room) only drifts — the photo is already the
- * right one, so there is no fly-in and no swap. A chapter leg
- * ('Step inside.', 'Further in.') reveals with the gentle
- * CHAPTER_OUT_EASE instead of the strong DRONE_OUT_EASE, so the
- * room opens gradually over the whole reveal instead of snapping
- * to full frame in the first ~150ms after the cut.
+ * flies in (1 → 1.8), passes through at the peak, and reveals by
+ * zooming out (1.8 → 1); the swap happens at CUT_AT, exactly
+ * where the scale peaks. A same-photo leg (chapter → its room)
+ * only drifts — the photo is already the right one, so there is
+ * no fly-in and no swap. One peak, one duration, every leg.
  */
-export function droneScaleKeyframes(
-  direction: 'forward' | 'back',
-  samePhoto: boolean,
-  mobile: boolean,
-  chapter = false,
-): DroneScale {
+export function droneScaleKeyframes(samePhoto: boolean): DroneScale {
   if (samePhoto) {
-    return { values: [1, ZOOM_SAME_PHOTO], times: [0, 1], eases: [DRONE_DRIFT_EASE] };
+    return { values: [1, ZOOM_SAME_PHOTO], times: [0, 1], eases: [DRIFT_EASE] };
   }
-  const peak =
-    direction === 'back'
-      ? mobile
-        ? DRONE_PEAK_BACK_MOBILE
-        : DRONE_PEAK_BACK
-      : mobile
-        ? DRONE_PEAK_MOBILE
-        : DRONE_PEAK_DESKTOP;
   return {
-    values: [1, peak, 1],
+    values: [1, PEAK, 1],
     times: [0, CUT_AT, 1],
-    eases: [DRONE_IN_EASE, chapter ? CHAPTER_OUT_EASE : DRONE_OUT_EASE],
+    eases: [IN_EASE, OUT_EASE],
   };
 }
 
@@ -370,17 +272,6 @@ export function stopSceneForId(id: string): number | null {
   return isStop(index) ? index : null;
 }
 
-/** How long one leg of a flight into `sceneIndex` lasts. On a
-    phone every leg is slower (FLIGHT_MS_MOBILE / CHAPTER_MS_MOBILE):
-    the deep zoom on a narrow portrait crop is heavier on the GPU,
-    so a slower leg keeps the flight smooth. Desktop is unchanged. */
-export function legMsFor(sceneIndex: number, mobile = false): number {
-  if (isChapterScene(sceneIndex)) {
-    return mobile ? CHAPTER_MS_MOBILE : CHAPTER_MS;
-  }
-  return mobile ? FLIGHT_MS_MOBILE : FLIGHT_MS;
-}
-
 export interface FlightPlan {
   /** Shots in order: a chapter beat first when the stop has one. */
   shots: number[];
@@ -396,14 +287,12 @@ export interface FlightState {
   flight: FlightPlan | null;
   /** The shot fading out during a flight, or null. */
   outgoing: number | null;
-  /** The scene whose photo the base photo element shows. It is
-      the room the user is standing in (or leaving, during a
-      flight). At the pass-through — the deep-zoom peak, the
-      midpoint of the leg — the incoming shot first dissolves in
-      over it (see `dissolve`); when the dissolve completes the
-      base flips to the incoming shot, so the element shows the
-      next room as it zooms out to reveal it. When a leg
-      completes it is the shot that leg revealed. */
+  /** The scene whose photo the base photo element shows. At the
+      pass-through the incoming shot first dissolves in over it
+      (see `dissolve`); when the dissolve completes the base flips
+      to the incoming shot, so the element shows the next room as
+      it zooms out to reveal it. When a leg completes it is the
+      shot that leg revealed. */
   photo: number;
   /** The shot dissolving in at the pass-through, or null when no
       dissolve is running. While set, the stage renders a second
@@ -479,10 +368,10 @@ export function flightReducer(state: FlightState, action: FlightAction): FlightS
       const flight = state.flight;
       if (!flight) return state;
       if (flight.legIndex < flight.shots.length - 1) {
-        // The leg just revealed its shot: the base already
-        // flipped to it at the cut (after the dissolve), so the
-        // next leg starts from it. Any dissolve is over by now;
-        // clear it so the next leg starts with a single photo.
+        // The leg just revealed its shot: the base already flipped
+        // to it at the cut (after the dissolve), so the next leg
+        // starts from it. Any dissolve is over by now; clear it so
+        // the next leg starts with a single photo.
         return {
           ...state,
           flight: { ...flight, legIndex: flight.legIndex + 1 },
@@ -552,10 +441,8 @@ export interface FlightController {
   /** Duration of the leg in progress, ms (0 when standing still). */
   legMs: number;
   /** The drone's scale keyframes for the leg in progress:
-      fly in deep, pass through at the peak, reveal by zooming
-      out (or a gentle drift on a same-photo leg). Memoised on
-      the leg — never on the photo — so the re-render that flips
-      the source at the peak cannot restart the zoom. */
+      fly in, pass through at the peak, reveal by zooming out
+      (or a gentle drift on a same-photo leg). */
   scaleKeyframes: DroneScale;
   /** The scene whose photo the base photo element shows. It
       flips to the incoming shot at the cut, after the dissolve. */
@@ -570,23 +457,6 @@ export interface FlightController {
   back: () => void;
   /** Fly directly to a nav stop (tower / living / suites / reserve). */
   goToScene: (id: string) => void;
-}
-
-/** True on a narrow (phone) viewport. */
-export function useIsMobile(): boolean {
-  const [mobile, setMobile] = useState(
-    () =>
-      typeof window !== 'undefined' &&
-      window.matchMedia('(max-width: 900px)').matches,
-  );
-  useEffect(() => {
-    const mq = window.matchMedia('(max-width: 900px)');
-    const onChange = () => setMobile(mq.matches);
-    onChange();
-    mq.addEventListener('change', onChange);
-    return () => mq.removeEventListener('change', onChange);
-  }, []);
-  return mobile;
 }
 
 /** True when the user prefers reduced motion. */
@@ -608,73 +478,52 @@ export function usePrefersReducedMotion(): boolean {
 
 /**
  * The locked flight, owned by the App: the nav jumps and the stage
- * click/keyboard all drive this one controller. One leg = one async
- * driver (see below): wait for the midpoint, wait for the incoming
- * photo to be decoded, dissolve the incoming shot in over the
- * outgoing one, flip the base photo, wait for the reveal, then
- * complete the leg. The Motion scale animation runs on the same
- * durations, so they stay in step. Reduced motion jumps instantly
- * instead of flying.
+ * click/keyboard all drive this one controller. One leg = one
+ * driver: wait for the midpoint, wait for the incoming photo to be
+ * decoded, dissolve the incoming shot in over the outgoing one,
+ * flip the base photo, wait for the reveal, then complete the leg.
+ * Every photo was decoded at mount, so the decode wait is normally
+ * ~0ms — it is only a safety net against a bitmap evicted under
+ * memory pressure, so the stage never shows a black frame. The
+ * Motion scale animation runs on the same duration, so they stay
+ * in step. Reduced motion jumps instantly instead of flying.
  */
 export function useFlight(): FlightController {
   const [state, dispatch] = useReducer(flightReducer, initialFlightState);
   const reduced = usePrefersReducedMotion();
-  const mobile = useIsMobile();
 
   const flying = state.flight !== null;
   const incoming = state.flight ? state.flight.shots[state.flight.legIndex] : state.current;
   const direction = state.flight?.direction ?? 'forward';
-  /** On a phone the leg is slower (see legMsFor): the deep zoom
-      on a narrow portrait crop is heavier on the GPU, so a slower
-      leg keeps the flight smooth. Desktop is unchanged. */
-  const legMs = state.flight ? legMsFor(incoming, mobile) : 0;
+  const legMs = state.flight ? LEG_MS : 0;
   /** Whether this leg shows the same photo as the one being left
       (chapter → its room). Stable for the whole leg: it depends
       on `incoming` and `outgoing`, never on `photo` (which flips
       at the pass-through). */
   const samePhoto =
     flying && state.outgoing !== null && SCENES[incoming].img === SCENES[state.outgoing].img;
-  /** The drone's scale keyframes for this leg. Memoised on the
-      leg — never on the photo — so the re-render that flips the
-      source at the peak cannot restart the zoom. A chapter leg
-      reveals with the gentle CHAPTER_OUT_EASE (see
-      droneScaleKeyframes), so `incoming` is a dependency: the
-      keyframes change when the leg changes from a chapter to a
-      room even when direction/samePhoto do not. */
-  const scaleKeyframes = useMemo(
-    () => droneScaleKeyframes(direction, samePhoto, mobile, isChapterScene(incoming)),
-    [direction, samePhoto, mobile, incoming],
-  );
+  /** The drone's scale keyframes for this leg. One peak, one
+      duration, every leg — the only input is whether the leg
+      changes the photo. */
+  const scaleKeyframes = useMemo(() => droneScaleKeyframes(samePhoto), [samePhoto]);
 
-  // The leg driver: one async sequence per leg — wait for the
-  // midpoint (the pass-through), wait for the incoming photo to be
-  // decoded, start the dissolve, wait for it to finish, flip the
-  // base photo (the cut), wait for the rest of the reveal, then
-  // complete the leg. The dissolve is GATED on the decode: it
-  // never starts while the incoming photo is still pending, so the
-  // stage never shows a black frame. (The old code flipped the
-  // source on a bare timer at the midpoint, and the pre-decode at
-  // leg start was fire-and-forget — on the user's laptop the
-  // living-room photo was still loading at the swap, so the whole
-  // stage went black for a moment.) The leg extends by however
-  // long the decode takes past the midpoint — normally ~0ms,
-  // because the photo was decoded at mount — so the reveal always
-  // starts after the dissolve, and the leg always completes after
-  // the reveal. The dissolve, the cut and the leg completion are
-  // in one sequence, so the cut can never fire after the leg
-  // already completed (which would leave the photo wrong).
+  // The leg driver: wait for the midpoint (the pass-through), wait
+  // for the incoming photo to be decoded, start the dissolve, wait
+  // for it to finish, flip the base photo (the cut), wait for the
+  // rest of the reveal, then complete the leg. The dissolve is
+  // GATED on the decode: it never starts while the incoming photo
+  // is still pending, so the stage never shows a black frame. The
+  // dissolve, the cut and the leg completion are in one sequence,
+  // so the cut can never fire after the leg already completed
+  // (which would leave the photo wrong).
   useEffect(() => {
     if (!state.flight) return;
     let cancelled = false;
     const legIndex = state.flight.legIndex;
-    const ms = legMs;
     const shot = incoming;
-    // Start decoding the incoming photo at leg start. (It was
-    // already decoded at mount; this is a cheap re-decode that
-    // covers a bitmap evicted under memory pressure.)
     const decoded = decodePhoto(asset(SCENES[shot].img));
     const run = async () => {
-      await sleep(ms * CUT_AT);
+      await sleep(LEG_MS * CUT_AT);
       if (cancelled) return;
       await decoded;
       if (cancelled) return;
@@ -682,7 +531,7 @@ export function useFlight(): FlightController {
       await sleep(DISSOLVE_MS);
       if (cancelled) return;
       dispatch({ type: 'cut', legIndex });
-      await sleep(Math.max(0, ms * (1 - CUT_AT) - DISSOLVE_MS));
+      await sleep(Math.max(0, LEG_MS * (1 - CUT_AT) - DISSOLVE_MS));
       if (cancelled) return;
       dispatch({ type: 'completeLeg' });
     };
@@ -690,7 +539,7 @@ export function useFlight(): FlightController {
     return () => {
       cancelled = true;
     };
-  }, [state.flight, legMs, incoming]);
+  }, [state.flight, incoming]);
 
   const advance = useCallback(() => {
     if (reduced) {
