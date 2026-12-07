@@ -220,7 +220,9 @@ function FlightLayer({ scene, mode, legMs, onNavigate }: LayerProps) {
 /** One hidden <img> per unique photo, so every room is fetched and
     decoded up front and the next room's photo is ready the moment
     a leg starts. (The living-room photo is shared by its chapter
-    and the room, so there are 6 unique photos for 7 scenes.) */
+    and the room, and the master-suite photo is shared by its
+    chapter and the room, so there are 5 unique photos for 7
+    scenes — the dark hallway is no longer part of the journey.) */
 const UNIQUE_PHOTOS: string[] = [...new Set(SCENES.map((s) => s.img))];
 
 /**
@@ -232,23 +234,22 @@ const UNIQUE_PHOTOS: string[] = [...new Set(SCENES.map((s) => s.img))];
  * final stop.
  *
  * One flight, one speed, one peak: every leg is 1600ms, every
- * photo-change leg flies in to 1.8x and reveals back to 1. The
+ * photo-change leg flies in to 1.5x and reveals back to 1. The
  * photos are 1200×800 (~80–125KB), so the per-frame GPU cost
  * stays low on a phone — the old 1920×1280 (~500KB) bitmaps
  * dropped frames on the user's iPhone, which read as chaos
  * ('loạn y nguyên') on every previous version.
  *
  * The hand-off is a DRONE fly-in, pass through, reveal:
- *   - FLY IN: the photo zooms in (scale 1 → 1.8), as if the drone
+ *   - FLY IN: the photo zooms in (scale 1 → 1.5), as if the drone
  *     is flying toward and into the building.
  *   - PASS THROUGH: at the peak (the leg's midpoint) the next
  *     room DISSOLVES in over the current one (~280ms): a second
  *     photo layer fades in while both keep zooming, then the base
  *     photo flips to the new room and the dissolve layer unmounts.
- *     At 1.8x the image is abstract detail, so the pass-through
- *     reads as flying through the glass — and the dissolve makes
- *     the content change smooth even where the image is still
- *     recognisable. Outside the dissolve window there is a single
+ *     At 1.5x the image is still recognisable, so the dissolve —
+ *     not the zoom depth — is what makes the content change
+ *     smooth. Outside the dissolve window there is a single
  *     photo, so no double-exposure can linger — and the dissolve
  *     is short on purpose, never the long crossfade that flickered.
  *   - REVEAL: the next room's photo starts at the same peak zoom
