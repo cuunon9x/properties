@@ -8,27 +8,53 @@
 // links jump directly to a stop. A flight in progress ignores extra
 // clicks, so rapid clicking cannot queue up broken states.
 //
-// This is a FROM-SCRATCH rewrite (2026-12-07). The old flight
-// accumulated fixes — mobile/desktop branches, chapter-specific
-// timings, a gentler mobile peak, a dissolve bolted on — and the
-// user still reported 'loạn y nguyên' on their iPhone on every
-// version. Two root causes remained, so the rewrite fixes both:
-//   1. The photos were too heavy for a phone GPU: 1920×1280,
-//      ~500KB each. Scaling a bitmap that large in real time
-//      drops frames on an iPhone, which reads as chaos no matter
-//      how clean the code is. The photos are now 1200×800
-//      (~80–125KB each) — plenty for a 390px phone and a 1920px
-//      desktop, and far lighter per frame.
-//   2. The room change (swap) was visible as a cut. The rewrite
-//      makes the swap a short dissolve at the pass-through, built
-//      into the design from the start — not a patch.
+// This is a SECOND from-scratch rewrite (2026-12-07). The first
+// rewrite (light 1200px photos, one peak 1.8x, one leg 1600ms, a
+// dissolve at the pass-through) fixed the photo weight and the
+// visible swap — but the user still reported, on the rebuilt
+// version: 'click lần 1 ổn click lần 2-3 fail' — the FIRST click
+// flies fine, the SECOND and THIRD clicks FAIL. That symptom
+// points at the flight MECHANISM, not at zoom, duration, dissolve
+// or photo weight: the old mechanism ran on two coupled clocks
+// that could only stay in step for one leg —
+//   * a `useAnimationControls` + `useMotionValue` zoom, driven by
+//     React effects keyed on the leg (`incoming`) and on the
+//     dissolve, with a Phase 1 `start()` and a Phase 2 `start()`
+//     that had to fire in the right order on every leg, and
+//   * an async leg driver (another effect) that slept through the
+//     leg and dispatched dissolve / cut / completeLeg on timers.
+// The two halves communicated only through React state, so after
+// the first leg the controls or the driver could be left in a
+// state where the next leg never started properly — and on the
+// user's iPhone that is exactly what happened: leg 1 flew, legs
+// 2–3 did not.
 //
-// One flight, one speed, one peak:
+// The fix is to have ONE mechanism instead of two: the flight is
+// a single self-contained async sequence, run directly by the
+// click handler. Each click runs one sequence, start to finish,
+// and the sequence awaits each phase before starting the next:
+//   - fly in (scale 1 → 1.8, ease-in) — `await animate(...)`,
+//   - pass through (decode-gated dissolve, ~280ms) — the next
+//     room fades in over the current one while the reveal starts,
+//   - reveal (scale 1.8 → 1, ease-out) — `await` it,
+//   - complete the leg, then the next leg, until the flight lands.
+// There is no driver effect and no animation-controls object left
+// to get stuck: `animate()` is the standalone Motion function
+// (the same one the -VERSE flights use), called fresh for every
+// phase, awaited to completion, each time starting from the LIVE
+// scale (`scaleMV.get()`), so a leg boundary can never snap and a
+// later leg cannot inherit a stale animation. A click during a
+// flight is ignored three ways (the handler guard, the reducer's
+// `start` guard, and the sequence's own running flag), so rapid
+// clicking cannot start a second sequence.
+//
+// One flight, one speed, one peak (kept from the first rewrite):
 //   - Every leg lasts LEG_MS (1600ms). Rooms and chapters alike.
 //   - Every photo-change leg flies in to PEAK (1.8x) and reveals
 //     back to 1. At 1.8x the image is abstract detail at the peak,
 //     so the pass-through reads as flying through the glass — and
-//     with the lighter photos the per-frame GPU cost stays low.
+//     with the light 1200×800 photos the per-frame GPU cost stays
+//     low.
 //   - FLY IN (first half): scale 1 → 1.8, ease-in, so the camera
 //     picks up speed as it approaches the building.
 //   - PASS THROUGH (at the peak, the midpoint): the next room
@@ -41,32 +67,19 @@
 //     starts on a photo that is not ready.
 //   - REVEAL (second half): the next room zooms out 1.8 → 1,
 //     ease-out, so the drone slows as it arrives and the room is
-//     revealed gently.
+//     revealed gently. The reveal starts when the dissolve starts
+//     (so it overlaps the dissolve and the leg stays 1600ms).
 //   - A same-photo leg (chapter → its room) only drifts a little
 //     further in — the photo is already the right one.
-// The zoom runs IMPERATIVELY (animation controls + a motion
-// value), restarted explicitly at the start of every leg, each
-// phase with a SINGLE ease — the pattern the -VERSE flights use,
-// which provably renders in a real browser. (The zoom was once
-// declarative keyframes on a remounting element with a nested
-// ease array, and real Chrome's WAAPI path never applied it —
-// the photo was never caught above 1.2x, so the swap was an
-// unmasked hard cut.)
 // The overlay (scrim + copy) dissolves with a no-dip crossfade —
 // it is a tint and text, not a photo — so the text never dims the
 // frame. There is no blur filter anywhere, so the flight stays
 // crisp.
 
-import { useCallback, useEffect, useMemo, useReducer, useState } from 'react';
+import { useCallback, useEffect, useReducer, useRef, useState } from 'react';
+import { animate, useMotionValue, type MotionValue } from 'motion/react';
 import { SCENES, sceneById } from '../data/scenes';
 import { asset } from './assets';
-
-/** Promise-based setTimeout, for the leg driver. */
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    window.setTimeout(resolve, ms);
-  });
-}
 
 /**
  * Decode the photo at `url` (a full asset URL, as the <img> src).
@@ -107,7 +120,7 @@ export const CUT_AT = 0.5;
  * over the outgoing photo at the peak. ~280ms — long enough to read
  * as a smooth content change (not a cut) and short enough that it
  * never lingers as a muddy double-exposure. It fits inside the
- * second half of the leg (1600ms * 0.5 = 800ms) with the reveal
+ * second half of the leg (1600ms * 0.5 = 800ms), with the reveal
  * still to run after it. Gated on the incoming photo being decoded,
  * so it never starts on a photo that is not ready — no black or
  * empty frame.
@@ -202,36 +215,6 @@ export function coverageAt(
   return inc + (1 - inc) * out;
 }
 
-export type DroneEase = [number, number, number, number];
-
-export interface DroneScale {
-  /** Scale keyframes for the single photo element over one leg. */
-  values: number[];
-  /** Keyframe times (0–1), same length as values. */
-  times: number[];
-  /** One ease per segment (values.length - 1 entries). */
-  eases: DroneEase[];
-}
-
-/**
- * The drone's scale keyframes for one leg. A photo-change leg
- * flies in (1 → 1.8), passes through at the peak, and reveals by
- * zooming out (1.8 → 1); the swap happens at CUT_AT, exactly
- * where the scale peaks. A same-photo leg (chapter → its room)
- * only drifts — the photo is already the right one, so there is
- * no fly-in and no swap. One peak, one duration, every leg.
- */
-export function droneScaleKeyframes(samePhoto: boolean): DroneScale {
-  if (samePhoto) {
-    return { values: [1, ZOOM_SAME_PHOTO], times: [0, 1], eases: [DRIFT_EASE] };
-  }
-  return {
-    values: [1, PEAK, 1],
-    times: [0, CUT_AT, 1],
-    eases: [IN_EASE, OUT_EASE],
-  };
-}
-
 /** Scene indexes the user can land on, in journey order:
     tower, pool, living room, master suite, reserve panel. */
 export const STOPS: number[] = [0, 1, 3, 5, 6];
@@ -276,8 +259,34 @@ export interface FlightPlan {
   /** Shots in order: a chapter beat first when the stop has one. */
   shots: number[];
   legIndex: number;
-  direction: 'forward' | 'back';
   destination: number;
+  /** The stop the flight leaves from (== current at plan time). */
+  from: number;
+}
+
+/**
+ * The plan for stepping forward from `current` to the next stop
+ * (the click / Right key): the chapter beat first when the
+ * destination has one ('Step inside.' before the living room,
+ * 'Further in.' before the suite). Null at the end (reserve).
+ */
+export function planAdvance(current: number): FlightPlan | null {
+  const next = nextStop(current);
+  if (next === null) return null;
+  const chapter = chapterBefore(next);
+  const shots = chapter !== null ? [chapter, next] : [next];
+  return { shots, legIndex: 0, destination: next, from: current };
+}
+
+/**
+ * The plan for flying directly to `target` (back, or a nav jump):
+ * one leg, no chapter beat in between — a back flight skips the
+ * chapters, and a nav jump flies straight to its room. Null when
+ * the target is not a stop, or is the room you are already in.
+ */
+export function planDirect(current: number, target: number): FlightPlan | null {
+  if (!isStop(target) || target === current) return null;
+  return { shots: [target], legIndex: 0, destination: target, from: current };
 }
 
 export interface FlightState {
@@ -312,57 +321,25 @@ export const initialFlightState: FlightState = {
 };
 
 export type FlightAction =
-  | { type: 'advance' }
-  | { type: 'back' }
-  | { type: 'goTo'; target: number }
+  | { type: 'start'; plan: FlightPlan }
   | { type: 'completeLeg' }
   | { type: 'dissolve'; legIndex: number }
   | { type: 'cut'; legIndex: number }
   | { type: 'jump'; target: number };
 
 /**
- * Pure state machine for the locked flight. Any navigation action
- * while a flight is in progress is ignored, so a click (or key)
- * during a flight can never queue up broken states.
+ * Pure state machine for the locked flight. The flight sequence
+ * (see `useFlight`) is the only thing that dispatches `start` /
+ * `dissolve` / `cut` / `completeLeg`, in order, one leg at a time
+ * — so the `start` guard (ignore while flying) and the legIndex
+ * guards (ignore a dissolve/cut for the wrong leg) are belt and
+ * braces against a second sequence ever starting mid-flight.
  */
 export function flightReducer(state: FlightState, action: FlightAction): FlightState {
   switch (action.type) {
-    case 'advance': {
+    case 'start': {
       if (state.flight) return state;
-      const next = nextStop(state.current);
-      if (next === null) return state;
-      const chapter = chapterBefore(next);
-      const shots = chapter !== null ? [chapter, next] : [next];
-      return {
-        ...state,
-        flight: { shots, legIndex: 0, direction: 'forward', destination: next },
-        outgoing: state.current,
-      };
-    }
-    case 'back': {
-      if (state.flight) return state;
-      const prev = prevStop(state.current);
-      if (prev === null) return state;
-      return {
-        ...state,
-        flight: { shots: [prev], legIndex: 0, direction: 'back', destination: prev },
-        outgoing: state.current,
-      };
-    }
-    case 'goTo': {
-      if (state.flight) return state;
-      const target = action.target;
-      if (!isStop(target) || target === state.current) return state;
-      return {
-        ...state,
-        flight: {
-          shots: [target],
-          legIndex: 0,
-          direction: target > state.current ? 'forward' : 'back',
-          destination: target,
-        },
-        outgoing: state.current,
-      };
+      return { ...state, flight: action.plan, outgoing: state.current };
     }
     case 'completeLeg': {
       const flight = state.flight;
@@ -392,9 +369,8 @@ export function flightReducer(state: FlightState, action: FlightAction): FlightS
     }
     case 'dissolve': {
       const flight = state.flight;
-      // A stale dissolve timer firing after its leg already
-      // finished must be a no-op — otherwise it would fade a
-      // photo in mid-way through the next leg.
+      // A dissolve for the wrong leg must be a no-op — otherwise
+      // it would fade a photo in mid-way through the next leg.
       if (!flight || flight.legIndex !== action.legIndex) return state;
       const shot = flight.shots[flight.legIndex];
       // A same-photo leg (chapter → its room) shows the same
@@ -404,9 +380,8 @@ export function flightReducer(state: FlightState, action: FlightAction): FlightS
     }
     case 'cut': {
       const flight = state.flight;
-      // A stale cut timer firing after its leg already finished
-      // must be a no-op — otherwise it would flip the photo
-      // mid-way through the next leg.
+      // A cut for the wrong leg must be a no-op — otherwise it
+      // would flip the photo mid-way through the next leg.
       if (!flight || flight.legIndex !== action.legIndex) return state;
       const shot = flight.shots[flight.legIndex];
       // The dissolve (if one ran) is over: the base takes over
@@ -437,13 +412,8 @@ export interface FlightController {
   /** The shot fading out during a flight, or null. */
   outgoing: number | null;
   flying: boolean;
-  direction: 'forward' | 'back';
   /** Duration of the leg in progress, ms (0 when standing still). */
   legMs: number;
-  /** The drone's scale keyframes for the leg in progress:
-      fly in, pass through at the peak, reveal by zooming out
-      (or a gentle drift on a same-photo leg). */
-  scaleKeyframes: DroneScale;
   /** The scene whose photo the base photo element shows. It
       flips to the incoming shot at the cut, after the dissolve. */
   photo: number;
@@ -451,6 +421,14 @@ export interface FlightController {
       dissolve is running. While set, the stage renders a second
       photo layer (this shot) fading in over the base photo. */
   dissolve: number | null;
+  /** The photo's live scale, driven by the flight sequence
+      (standalone `animate()` calls on this value — not by React
+      props, not by animation controls). The photo element binds
+      it in its style. */
+  scaleMV: MotionValue<number>;
+  /** The dissolve layer's live opacity, driven by the flight
+      sequence. 0 when no dissolve is running. */
+  dissolveMV: MotionValue<number>;
   /** Fly into the next room (ignored while flying / at the end). */
   advance: () => void;
   /** Fly back to the previous room (ignored while flying / at the tower). */
@@ -478,98 +456,148 @@ export function usePrefersReducedMotion(): boolean {
 
 /**
  * The locked flight, owned by the App: the nav jumps and the stage
- * click/keyboard all drive this one controller. One leg = one
- * driver: wait for the midpoint, wait for the incoming photo to be
- * decoded, dissolve the incoming shot in over the outgoing one,
- * flip the base photo, wait for the reveal, then complete the leg.
- * Every photo was decoded at mount, so the decode wait is normally
- * ~0ms — it is only a safety net against a bitmap evicted under
- * memory pressure, so the stage never shows a black frame. The
- * Motion scale animation runs on the same duration, so they stay
- * in step. Reduced motion jumps instantly instead of flying.
+ * click/keyboard all drive this one controller.
+ *
+ * One click = one self-contained async sequence (`runPlan`), run
+ * directly by the click handler — no driver effect, no animation
+ * controls. The sequence awaits each phase before starting the
+ * next, so every leg runs to completion and the next leg starts
+ * from a clean state: fly in (scale 1 → 1.8, ease-in) → wait for
+ * the incoming photo to decode → dissolve it in over the outgoing
+ * one (280ms) while the reveal starts → flip the base photo (the
+ * cut) → wait for the reveal (scale 1.8 → 1, ease-out) → complete
+ * the leg. Every photo was decoded at mount, so the decode wait
+ * is normally ~0ms — it is only a safety net against a bitmap
+ * evicted under memory pressure, so the stage never shows a black
+ * frame. Each `animate()` is a fresh standalone call on the motion
+ * value (the -VERSE pattern), starting from the LIVE scale
+ * (`scaleMV.get()`), with a SINGLE ease — never a nested ease
+ * array — so a leg boundary can never snap and a later leg cannot
+ * inherit a stale animation. A click during a flight is ignored
+ * three ways: the handler guard (`state.flight`), the reducer's
+ * `start` guard, and the sequence's own running flag. Reduced
+ * motion jumps instantly instead of flying.
  */
 export function useFlight(): FlightController {
   const [state, dispatch] = useReducer(flightReducer, initialFlightState);
   const reduced = usePrefersReducedMotion();
+  const scaleMV = useMotionValue(1);
+  const dissolveMV = useMotionValue(0);
+  const runningRef = useRef(false);
 
   const flying = state.flight !== null;
   const incoming = state.flight ? state.flight.shots[state.flight.legIndex] : state.current;
-  const direction = state.flight?.direction ?? 'forward';
   const legMs = state.flight ? LEG_MS : 0;
-  /** Whether this leg shows the same photo as the one being left
-      (chapter → its room). Stable for the whole leg: it depends
-      on `incoming` and `outgoing`, never on `photo` (which flips
-      at the pass-through). */
-  const samePhoto =
-    flying && state.outgoing !== null && SCENES[incoming].img === SCENES[state.outgoing].img;
-  /** The drone's scale keyframes for this leg. One peak, one
-      duration, every leg — the only input is whether the leg
-      changes the photo. */
-  const scaleKeyframes = useMemo(() => droneScaleKeyframes(samePhoto), [samePhoto]);
 
-  // The leg driver: wait for the midpoint (the pass-through), wait
-  // for the incoming photo to be decoded, start the dissolve, wait
-  // for it to finish, flip the base photo (the cut), wait for the
-  // rest of the reveal, then complete the leg. The dissolve is
-  // GATED on the decode: it never starts while the incoming photo
-  // is still pending, so the stage never shows a black frame. The
-  // dissolve, the cut and the leg completion are in one sequence,
-  // so the cut can never fire after the leg already completed
-  // (which would leave the photo wrong).
-  useEffect(() => {
-    if (!state.flight) return;
-    let cancelled = false;
-    const legIndex = state.flight.legIndex;
-    const shot = incoming;
-    const decoded = decodePhoto(asset(SCENES[shot].img));
-    const run = async () => {
-      await sleep(LEG_MS * CUT_AT);
-      if (cancelled) return;
-      await decoded;
-      if (cancelled) return;
-      dispatch({ type: 'dissolve', legIndex });
-      await sleep(DISSOLVE_MS);
-      if (cancelled) return;
-      dispatch({ type: 'cut', legIndex });
-      await sleep(Math.max(0, LEG_MS * (1 - CUT_AT) - DISSOLVE_MS));
-      if (cancelled) return;
-      dispatch({ type: 'completeLeg' });
-    };
-    run();
-    return () => {
-      cancelled = true;
-    };
-  }, [state.flight, incoming]);
+  // One click = one sequence. It runs the plan's legs in order,
+  // awaiting each phase, and dispatches the state changes (start /
+  // dissolve / cut / completeLeg) at the right moments. It is
+  // guarded by `runningRef` (set synchronously, before the first
+  // await) so a second click can never start a second sequence
+  // while one is running — the handler guard and the reducer's
+  // `start` guard back it up.
+  const runPlan = useCallback(
+    async (plan: FlightPlan) => {
+      if (runningRef.current) return;
+      runningRef.current = true;
+      try {
+        dispatch({ type: 'start', plan });
+        for (let i = 0; i < plan.shots.length; i++) {
+          const shot = plan.shots[i];
+          const from = i === 0 ? plan.from : plan.shots[i - 1];
+          const samePhoto = SCENES[shot].img === SCENES[from].img;
+          if (samePhoto) {
+            // Chapter → its room: the photo is already the right
+            // one, so it only drifts a little further in.
+            await animate(scaleMV, [scaleMV.get(), ZOOM_SAME_PHOTO], {
+              duration: LEG_MS / 1000,
+              ease: DRIFT_EASE,
+            });
+          } else {
+            // Phase 1 — fly in to the peak.
+            await animate(scaleMV, [scaleMV.get(), PEAK], {
+              duration: (LEG_MS * CUT_AT) / 1000,
+              ease: IN_EASE,
+            });
+            // Pass-through — decode-gated dissolve. The dissolve
+            // never starts while the incoming photo is still
+            // pending, so the stage never shows a black frame.
+            await decodePhoto(asset(SCENES[shot].img));
+            dissolveMV.set(0);
+            dispatch({ type: 'dissolve', legIndex: i });
+            // Phase 2 — reveal. It starts NOW, so it overlaps the
+            // dissolve and the leg stays 1600ms: the room is
+            // already opening up while the new shot fades in.
+            const reveal = animate(scaleMV, [scaleMV.get(), 1], {
+              duration: (LEG_MS * (1 - CUT_AT)) / 1000,
+              ease: OUT_EASE,
+            });
+            await animate(dissolveMV, 1, {
+              duration: DISSOLVE_MS / 1000,
+              ease: 'linear',
+            });
+            dispatch({ type: 'cut', legIndex: i });
+            dissolveMV.set(0);
+            await reveal;
+          }
+          dispatch({ type: 'completeLeg' });
+        }
+      } finally {
+        runningRef.current = false;
+      }
+    },
+    [scaleMV, dissolveMV],
+  );
+
+  const jumpTo = useCallback(
+    (target: number) => {
+      dispatch({ type: 'jump', target });
+      scaleMV.set(1);
+      dissolveMV.set(0);
+    },
+    [scaleMV, dissolveMV],
+  );
 
   const advance = useCallback(() => {
     if (reduced) {
       const next = nextStop(state.current);
-      if (next !== null) dispatch({ type: 'jump', target: next });
+      if (next !== null) jumpTo(next);
       return;
     }
-    dispatch({ type: 'advance' });
-  }, [reduced, state]);
+    if (state.flight) return;
+    const plan = planAdvance(state.current);
+    if (plan === null) return;
+    void runPlan(plan);
+  }, [reduced, state, runPlan, jumpTo]);
 
   const back = useCallback(() => {
     if (reduced) {
       const prev = prevStop(state.current);
-      if (prev !== null) dispatch({ type: 'jump', target: prev });
+      if (prev !== null) jumpTo(prev);
       return;
     }
-    dispatch({ type: 'back' });
-  }, [reduced, state]);
+    if (state.flight) return;
+    const prev = prevStop(state.current);
+    if (prev === null) return;
+    const plan = planDirect(state.current, prev);
+    if (plan === null) return;
+    void runPlan(plan);
+  }, [reduced, state, runPlan, jumpTo]);
 
   const goToScene = useCallback(
     (id: string) => {
       const target = stopSceneForId(id);
       if (target === null || target === state.current) return;
       if (reduced) {
-        dispatch({ type: 'jump', target });
+        jumpTo(target);
         return;
       }
-      dispatch({ type: 'goTo', target });
+      if (state.flight) return;
+      const plan = planDirect(state.current, target);
+      if (plan === null) return;
+      void runPlan(plan);
     },
-    [reduced, state],
+    [reduced, state, runPlan, jumpTo],
   );
 
   // Keyboard: Right / Down / Space / Enter steps in, Left / Up
@@ -604,11 +632,11 @@ export function useFlight(): FlightController {
     incoming,
     outgoing: state.outgoing,
     flying,
-    direction,
     legMs,
-    scaleKeyframes,
     photo: state.photo,
     dissolve: state.dissolve,
+    scaleMV,
+    dissolveMV,
     advance,
     back,
     goToScene,
