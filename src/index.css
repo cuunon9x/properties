@@ -142,6 +142,15 @@ a {
   object-fit: cover;
 }
 
+/* The dissolve layer reuses .photo (absolute, inset -2%, z-index
+   0): it paints above the base photo because it comes later in
+   the DOM, and below the overlay layers (z-index 1/3). Only
+   mounted during the ~280ms pass-through dissolve, so a phone
+   carries two large textures only for that brief window. */
+.photo-dissolve {
+  /* Geometry comes from .photo; nothing extra needed. */
+}
+
 /* Hidden preload strip: one <img> per unique room photo, fetched
    and decoded up front, so the single visible photo's source swap
    at the cut is instant. Zero-size and hidden — never visible, and
