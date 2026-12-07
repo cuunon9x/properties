@@ -83,27 +83,25 @@ function layerMode(container: HTMLElement, id: string): string | null {
   return container.querySelector(`main [data-scene="${id}"]`)?.getAttribute('data-mode') ?? null;
 }
 
-/** Fast-forward the flight's leg timer (the clock that lands a leg). */
-async function waitLeg(ms: number): Promise<void> {
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(ms);
-  });
-}
-
 /**
- * Advance fake time in small steps, so Motion's rAF-driven animation
- * loop progresses. A single large jump does not drive the imperative
- * animation in jsdom (the scale stays at 1), while 100ms steps let
- * it run to the peak — in a real browser rAF fires at 60fps, so this
- * is a test-harness artifact, not a product behaviour. Use this
- * wherever the test reads the photo's live scale.
+ * Advance fake time in small steps, so Motion's rAF-driven
+ * animation loop progresses. The flight sequence awaits
+ * `animate()` promises, which only resolve when the loop ticks —
+ * a single large jump does not drive the loop in jsdom (the scale
+ * stays at 1 and the sequence never completes), while 100ms steps
+ * let every phase run to completion. In a real browser rAF fires
+ * at 60fps, so this is a test-harness artifact, not a product
+ * behaviour. Use this wherever the test waits for a leg to land
+ * or reads the photo's live scale.
  */
-async function advanceMs(ms: number): Promise<void> {
+async function waitLeg(ms: number): Promise<void> {
   const step = 100;
   let remaining = ms;
   while (remaining > 0) {
     const n = Math.min(step, remaining);
-    await waitLeg(n);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(n);
+    });
     remaining -= n;
   }
 }
@@ -220,7 +218,7 @@ describe('SARAB app', () => {
     // Mid-dissolve the incoming layer is partly visible (opacity
     // between 0 and 1), and both layers share the same zoom — they
     // are the same shot at the same scale, so the morph is clean.
-    await advanceMs(DISSOLVE_MS / 2);
+    await waitLeg(DISSOLVE_MS / 2);
     const opacity = parseFloat(dissolveLayer()?.style.opacity || '0');
     expect(opacity).toBeGreaterThan(0);
     expect(opacity).toBeLessThan(1);
@@ -229,13 +227,19 @@ describe('SARAB app', () => {
       1,
     );
     // After the dissolve the base flips to the pool and the
-    // dissolve layer unmounts — back to one photo.
-    await waitLeg(DISSOLVE_MS / 2 + 1);
+    // dissolve layer unmounts — back to one photo. The dissolve
+    // runs 280ms from the pass-through (~800ms), but Motion
+    // completes an animation on the next rAF tick after its end
+    // time, so the cut can land up to ~16ms after 1080ms — the
+    // +20ms slack is that tick granularity, not product slowness.
+    await waitLeg(DISSOLVE_MS / 2 + 20);
     expect(photoImg().getAttribute('src')).toContain('pool-deck.webp');
     expect(dissolveLayer()).toBeNull();
     expect(container.querySelectorAll('#flight .photo-img').length).toBe(1);
     // The flight lands on the pool; the single photo is the pool.
-    await waitLeg(LEG_MS * (1 - CUT_AT) - DISSOLVE_MS - 1);
+    // Same tick granularity on the reveal (800ms from ~800ms):
+    // allow a little past 1600ms for the leg to complete.
+    await waitLeg(LEG_MS * (1 - CUT_AT) - DISSOLVE_MS + 20);
     expect(landedScenes(container)).toEqual(['pool']);
     expect(photoImg().getAttribute('src')).toContain('pool-deck.webp');
     expect(container.querySelectorAll('#flight .photo-img').length).toBe(1);
@@ -262,11 +266,11 @@ describe('SARAB app', () => {
     fireEvent.click(stage);
     // 700ms into the 1600ms leg (the fly-in is 800ms): the zoom is
     // near its 1.8x peak. Advance in small steps so Motion's rAF
-    // loop progresses (see advanceMs).
-    await advanceMs(700);
+    // loop progresses (see waitLeg).
+    await waitLeg(700);
     expect(scaleOf(photo())).toBeGreaterThan(1.5);
     // After the flight lands, the photo settles back to scale 1.
-    await advanceMs(LEG_MS);
+    await waitLeg(LEG_MS);
     expect(scaleOf(photo())).toBe(1);
   });
 
@@ -296,14 +300,14 @@ describe('SARAB app', () => {
     click(); // "Further in." — leg 0: living → hallway
     // 700ms into the 1600ms leg (fly-in is 800ms): the zoom is
     // near its 1.8x peak, well above 1.5.
-    await advanceMs(700);
+    await waitLeg(700);
     expect(scaleOf(photo())).toBeGreaterThan(1.5);
     await waitLeg(LEG_MS - 700);
     expect(photoImg().getAttribute('src')).toContain('hallway.webp');
     // Leg 1: hallway → suite. Mid fly-in of the 1600ms room leg
     // the zoom is deep again — it restarted at the leg boundary,
     // it did not stall at 1.
-    await advanceMs(700);
+    await waitLeg(700);
     expect(scaleOf(photo())).toBeGreaterThan(1.5);
     await waitLeg(LEG_MS - 700);
     expect(landedScenes(container)).toEqual(['suites']);
@@ -333,7 +337,7 @@ describe('SARAB app', () => {
     click(); // "Step inside." — leg 0: pool → living-room (chapter)
     // 700ms into the 1600ms leg (fly-in is 800ms): the zoom is
     // near its 1.8x peak, well above 1.5.
-    await advanceMs(700);
+    await waitLeg(700);
     expect(scaleOf(photo())).toBeGreaterThan(1.5);
     // The leg completes: the photo flipped to the living room at
     // the pass-through, and the room leg settles onto it.
@@ -448,28 +452,48 @@ describe('SARAB app', () => {
     expect(screen.getByText('The Living Room')).toBeTruthy();
   });
 
-  it('the whole journey runs on clicks, ending at the reserve panel', async () => {
+  it('the whole journey runs on clicks, ending at the reserve panel — then Back all the way home', async () => {
+    // THE regression test for the bug the user reported on the
+    // rebuilt version: 'click lần 1 ổn click lần 2-3 fail' — the
+    // FIRST click flies fine, the SECOND and THIRD clicks FAIL.
+    // The old mechanism (animation controls + a separate leg-driver
+    // effect, coupled only through React state) could only stay in
+    // step for one leg, so later legs never started properly on
+    // the user's iPhone. The flight is now one self-contained async
+    // sequence per click, so EVERY click must run a complete flight
+    // and land — forward through the whole journey AND back again.
+    // This test clicks through every leg (tower → pool → living →
+    // suite → reserve), then Back through every room to the tower,
+    // and proves each leg lands and the photo changes correctly.
     vi.useFakeTimers();
     const { container } = render(<App />);
     const stage = container.querySelector('#flight') as HTMLElement;
     const click = () => fireEvent.click(stage);
+    const photoImg = () =>
+      container.querySelector('#flight .photo > .photo-img') as HTMLImageElement;
+    const backBtn = () =>
+      screen.getByRole('button', { name: /back to the previous room/i });
 
     click();
-    await waitLeg(LEG_MS); // pool
+    await waitLeg(LEG_MS); // pool — click 1
     expect(landedScenes(container)).toEqual(['pool']);
-    click(); // "Step inside."
+    expect(photoImg().getAttribute('src')).toContain('pool-deck.webp');
+    click(); // "Step inside." — click 2
     await waitLeg(LEG_MS);
     expect(layerMode(container, 'living')).toBe('incoming');
     await waitLeg(LEG_MS); // living
     expect(landedScenes(container)).toEqual(['living']);
-    click(); // "Further in."
+    expect(photoImg().getAttribute('src')).toContain('living-room.webp');
+    click(); // "Further in." — click 3
     await waitLeg(LEG_MS);
     expect(layerMode(container, 'suites')).toBe('incoming');
     await waitLeg(LEG_MS); // suites
     expect(landedScenes(container)).toEqual(['suites']);
-    click();
+    expect(photoImg().getAttribute('src')).toContain('master-suite.webp');
+    click(); // click 4
     await waitLeg(LEG_MS); // reserve
     expect(landedScenes(container)).toEqual(['reserve']);
+    expect(photoImg().getAttribute('src')).toContain('suite-detail.webp');
     expect(screen.getByText('Not a mirage.')).toBeTruthy();
     expect(screen.getByText('Reserve a private viewing')).toBeTruthy();
     expect(screen.getByText('4 Bedrooms')).toBeTruthy();
@@ -482,6 +506,50 @@ describe('SARAB app', () => {
     click();
     await waitLeg(LEG_MS);
     expect(landedScenes(container)).toEqual(['reserve']);
+    // Back all the way home: reserve → suites → living → pool → tower.
+    fireEvent.click(backBtn());
+    await waitLeg(LEG_MS);
+    expect(landedScenes(container)).toEqual(['suites']);
+    expect(photoImg().getAttribute('src')).toContain('master-suite.webp');
+    fireEvent.click(backBtn());
+    await waitLeg(LEG_MS);
+    expect(landedScenes(container)).toEqual(['living']);
+    expect(photoImg().getAttribute('src')).toContain('living-room.webp');
+    fireEvent.click(backBtn());
+    await waitLeg(LEG_MS);
+    expect(landedScenes(container)).toEqual(['pool']);
+    expect(photoImg().getAttribute('src')).toContain('pool-deck.webp');
+    fireEvent.click(backBtn());
+    await waitLeg(LEG_MS);
+    expect(landedScenes(container)).toEqual(['tower']);
+    expect(photoImg().getAttribute('src')).toContain('hero-tower.webp');
+    expect(screen.getByText('Click to step inside')).toBeTruthy();
+  });
+
+  it('rapid clicks during a flight start only one flight', async () => {
+    // A second click while a flight is running must be ignored —
+    // it must not start a second sequence, which would fight the
+    // first one for the photo and the scale. The guard is three
+    // deep (handler, reducer, sequence flag), so hammering the
+    // stage mid-flight still lands exactly one room.
+    vi.useFakeTimers();
+    const { container } = render(<App />);
+    const stage = container.querySelector('#flight') as HTMLElement;
+    const photoImg = () =>
+      container.querySelector('#flight .photo > .photo-img') as HTMLImageElement;
+
+    fireEvent.click(stage);
+    fireEvent.click(stage);
+    fireEvent.click(stage);
+    await waitLeg(LEG_MS);
+    expect(landedScenes(container)).toEqual(['pool']);
+    expect(photoImg().getAttribute('src')).toContain('pool-deck.webp');
+    // And the next click after landing still flies.
+    fireEvent.click(stage);
+    await waitLeg(LEG_MS);
+    await waitLeg(LEG_MS);
+    expect(landedScenes(container)).toEqual(['living']);
+    expect(photoImg().getAttribute('src')).toContain('living-room.webp');
   });
 
   it('the back control flies to the previous room', async () => {
