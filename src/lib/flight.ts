@@ -33,10 +33,10 @@
 // a single self-contained async sequence, run directly by the
 // click handler. Each click runs one sequence, start to finish,
 // and the sequence awaits each phase before starting the next:
-//   - fly in (scale 1 → 1.8, ease-in) — `await animate(...)`,
+//   - fly in (scale 1 → 1.5, ease-in) — `await animate(...)`,
 //   - pass through (decode-gated dissolve, ~280ms) — the next
 //     room fades in over the current one while the reveal starts,
-//   - reveal (scale 1.8 → 1, ease-out) — `await` it,
+//   - reveal (scale 1.5 → 1, ease-out) — `await` it,
 //   - complete the leg, then the next leg, until the flight lands.
 // There is no driver effect and no animation-controls object left
 // to get stuck: `animate()` is the standalone Motion function
@@ -50,12 +50,15 @@
 //
 // One flight, one speed, one peak (kept from the first rewrite):
 //   - Every leg lasts LEG_MS (1600ms). Rooms and chapters alike.
-//   - Every photo-change leg flies in to PEAK (1.8x) and reveals
-//     back to 1. At 1.8x the image is abstract detail at the peak,
-//     so the pass-through reads as flying through the glass — and
-//     with the light 1200×800 photos the per-frame GPU cost stays
-//     low.
-//   - FLY IN (first half): scale 1 → 1.8, ease-in, so the camera
+//   - Every photo-change leg flies in to PEAK (1.5x) and reveals
+//     back to 1. At 1.5x the image is still recognisable, so the
+//     DISSOLVE — not the zoom depth — is what masks the content
+//     change: the zoom stays gentle and the dissolve makes the swap
+//     smooth. 1.5x is gentle enough not to feel like a lunge on a
+//     portrait phone (at 1.8x the pool photo zoomed so tight the
+//     crop went very narrow), and with the light 1200×800 photos
+//     the per-frame GPU cost stays low.
+//   - FLY IN (first half): scale 1 → 1.5, ease-in, so the camera
 //     picks up speed as it approaches the building.
 //   - PASS THROUGH (at the peak, the midpoint): the next room
 //     DISSOLVES in over the current one (~280ms): a second photo
@@ -65,7 +68,7 @@
 //     photo, so no double-exposure can linger. The dissolve is
 //     gated on the incoming photo being decoded, so it never
 //     starts on a photo that is not ready.
-//   - REVEAL (second half): the next room zooms out 1.8 → 1,
+//   - REVEAL (second half): the next room zooms out 1.5 → 1,
 //     ease-out, so the drone slows as it arrives and the room is
 //     revealed gently. The reveal starts when the dissolve starts
 //     (so it overlaps the dissolve and the leg stays 1600ms).
@@ -129,13 +132,15 @@ export const DISSOLVE_MS = 280;
 
 /**
  * The drone's peak: how far the camera flies in before passing
- * through. 1.8x — deep enough that the image is abstract detail
- * at the peak (the pass-through reads as flying through the
- * glass), light enough for a phone GPU now that the photos are
- * 1200×800. One peak for every screen and every direction: no
+ * through. 1.5x — gentle enough not to feel like a lunge on a
+ * portrait phone (at 1.8x the pool photo zoomed so tight the crop
+ * went very narrow), and the 280ms dissolve — not the zoom depth
+ * — is what masks the content change now, so 1.5x is enough.
+ * Light enough for a phone GPU now that the photos are 1200×800.
+ * One peak for every screen and every direction: no
  * mobile/desktop branching, no shallower back peak.
  */
-export const PEAK = 1.8;
+export const PEAK = 1.5;
 
 /** Same-photo leg (chapter → its room): the photo is already
     there, so it only drifts a little further in. */
@@ -462,10 +467,10 @@ export function usePrefersReducedMotion(): boolean {
  * directly by the click handler — no driver effect, no animation
  * controls. The sequence awaits each phase before starting the
  * next, so every leg runs to completion and the next leg starts
- * from a clean state: fly in (scale 1 → 1.8, ease-in) → wait for
+ * from a clean state: fly in (scale 1 → 1.5, ease-in) → wait for
  * the incoming photo to decode → dissolve it in over the outgoing
  * one (280ms) while the reveal starts → flip the base photo (the
- * cut) → wait for the reveal (scale 1.8 → 1, ease-out) → complete
+ * cut) → wait for the reveal (scale 1.5 → 1, ease-out) → complete
  * the leg. Every photo was decoded at mount, so the decode wait
  * is normally ~0ms — it is only a safety net against a bitmap
  * evicted under memory pressure, so the stage never shows a black
