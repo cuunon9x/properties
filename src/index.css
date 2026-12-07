@@ -91,19 +91,13 @@ a {
   /* Dark stage: if any gap ever opened mid-flight it reads as a
      dark fade, never a white flash. */
   background: #0e0b09;
-  /* REAL 3D perspective (must match PERSPECTIVE_PX = 1000 in
-     lib/flight.ts): the photo flies on translateZ under this
-     perspective, so the camera moves forward through space and
-     the image grows because the camera moved — not because it
-     was scaled. A 2D zoom alone never felt like a drone, which
-     is why every previous version read as 'loạn'. 1000px is the
-     middle of the 900–1200px range: strong enough to read as
-     depth, gentle enough that the 3D poses still cover the
-     viewport (see .photo's inset and `apparentCoverage`). The
-     perspective only affects children with a 3D transform
-     (translateZ / rotateX) — the overlay layers (opacity and
-     2D y only) are untouched. */
-  perspective: 1000px;
+  /* No perspective, no 3D: the flight is a VIDEO now, not a
+     transform. The motion lives inside the video clip (decoded by
+     hardware); the photo is a static <img> and never moves, so
+     there is nothing for a perspective to act on. Every
+     transform-based version (2D zoom, 3D perspective) read as
+     'loạn xạ' on the user's iPhone, while a pre-rendered video
+     plays smoothly by construction. */
   /* No tap highlight, no text selection, no long-press callout on
      phones — a tap must only start the flight, never flash. */
   /* Fully inert: `none` (not `manipulation`) — no panning and no
@@ -137,23 +131,14 @@ a {
   pointer-events: auto;
 }
 
-/* Full-bleed photograph. Oversized 12% so the photo always
-   covers the viewport with margin, even at the 3D poses: under
-   a 1000px perspective, translateZ(-150px) shrinks the photo to
-   ~87% and translateZ(-600px) to ~63%, so a 2% overscan would
-   leave dark edges showing at the rest and far poses — a flicker.
-   At 124% the poses cover: rest ≈108%, far ≈116% (with the
-   far scale 1.5 compensating the perspective shrink), peak
-   ≈186% (see `apparentCoverage` in lib/flight.ts, and
-   PHOTO_SIZE = 1.24, which must match this inset). The flight
-   zoom crops inward from there, and the photo never drops below
-   full coverage. (No will-change here: only the visible photos
-   are promoted to their own GPU layer, inline in Flight.tsx,
-   so a phone carries at most two large textures during a
-   flight.) */
+/* Full-bleed photograph. STATIC: the photo never moves — the
+   motion is entirely inside the video clip — so it sits exactly
+   on the viewport (inset 0), no overscan. The old -12% overscan
+   existed only so the 3D poses (translateZ) still covered the
+   viewport; with no transform there is nothing to cover for. */
 .photo {
   position: absolute;
-  inset: -12%;
+  inset: 0;
   z-index: 0;
 }
 
@@ -163,13 +148,22 @@ a {
   object-fit: cover;
 }
 
-/* The dissolve layer reuses .photo (absolute, inset -2%, z-index
-   0): it paints above the base photo because it comes later in
-   the DOM, and below the overlay layers (z-index 1/3). Only
-   mounted during the ~280ms pass-through dissolve, so a phone
-   carries two large textures only for that brief window. */
-.photo-dissolve {
-  /* Geometry comes from .photo; nothing extra needed. */
+/* The leg's video clip — the flight itself. Full-bleed, exactly
+   like the photo (object-fit: cover), so the clip's frames and
+   the still underneath share the same framing: the clip's last
+   frame IS the destination photo at rest, so when the clip ends
+   and unmounts there is no jump. Same z-index 0 as the photo,
+   but later in the DOM, so it paints above the photo and below
+   the overlay layers (z-index 1/3). Mounted only while a video
+   flight runs. */
+.flight-video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  z-index: 0;
+  background: #0e0b09;
 }
 
 /* Hidden preload strip: one <img> per unique room photo, fetched
@@ -177,6 +171,19 @@ a {
    at the cut is instant. Zero-size and hidden — never visible, and
    it takes no pointer events. */
 .photo-preload {
+  position: absolute;
+  width: 0;
+  height: 0;
+  overflow: hidden;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+/* Hidden preload strip for the leg clips: one <video> per clip,
+   preloading (no autoplay), so a click never waits on a download
+   — the clip is already buffered and starts instantly. Same
+   zero-size hidden treatment as the photo strip. */
+.video-preload {
   position: absolute;
   width: 0;
   height: 0;
