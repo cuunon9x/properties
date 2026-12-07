@@ -17,13 +17,21 @@
 //     the building. A shallow zoom (1.25) reads as a slideshow;
 //     a deep zoom reads as a drone.
 //   - PASS THROUGH (at the peak, the midpoint): the photo swaps
-//     to the next room. At deep zoom the image is abstract detail
-//     (a blur of glass/concrete/wood), so the content change is
-//     masked — the swap reads as passing through the glass/wall,
-//     not as a cut. The swap is a single-photo-element src flip
-//     at the peak (never an opacity crossfade, which flickered,
-//     and never a long overlap), so a double-exposure is
-//     impossible by construction.
+//     to the next room through a SHORT dissolve (~280ms): the
+//     incoming room fades in over the outgoing room while both
+//     keep zooming. At deep zoom on desktop (2.2x) the image is
+//     abstract detail, so the dissolve is barely noticeable —
+//     the swap still reads as passing through the glass/wall.
+//     On a phone the peak is only 1.5x, so the image is still
+//     recognisable at the peak and a hard src flip reads as a
+//     visible cut — the user reported 'vẫn loạn' on their iPhone
+//     even after the gentler zoom (1.5x) and slower legs (2000ms)
+//     on the fresh ?v=3 link, so the swap itself was the problem,
+//     not the zoom. The dissolve is what makes the content change
+//     smooth there. It is short on purpose: a long crossfade (the
+//     old approach) lingered as a muddy double-exposure; 280ms
+//     is a smooth morph, not a blend. Outside the dissolve window
+//     there is only one photo, so no double-exposure can linger.
 //   - REVEAL (second half): the next room's photo starts at the
 //     same deep zoom and zooms OUT to scale 1, revealing the full
 //     room — as if the drone has entered and the camera settles
@@ -205,6 +213,20 @@ export const DRONE_PEAK_BACK_MOBILE = 1.3;
  */
 export const CUT_AT = 0.5;
 
+/**
+ * The pass-through dissolve: how long the incoming photo fades in
+ * over the outgoing photo at the deep-zoom peak. ~280ms — long
+ * enough to read as a smooth content change (not a cut) and short
+ * enough that it never lingers as a muddy double-exposure (the
+ * long crossfade that flickered before). It must fit inside the
+ * second half of the shortest leg (the desktop chapter leg:
+ * 1600ms * (1 - CUT_AT) = 800ms), with the reveal still to run
+ * after it. The dissolve is gated on the incoming photo being
+ * decoded (see the leg driver), so it never starts on a photo
+ * that is not ready — no black or empty frame.
+ */
+export const DISSOLVE_MS = 280;
+
 /** Same-photo leg (chapter → its room): the photo is already
     there, so it only drifts a little further in instead of
     flying in deep. */
@@ -228,9 +250,11 @@ export function keyframeValueAt(values: number[], times: number[], t: number): n
  * Overlay hand-off (the OVERLAY only — scrim + copy — not the
  * photo). A no-dip crossfade: the incoming overlay is fully
  * opaque before the outgoing leaves, so the frame never dims.
- * The PHOTO never uses opacity: it is a single element whose
- * source flips at the deep-zoom peak, so two photos can never
- * blend into a double-exposure.
+ * The PHOTO has its own short dissolve at the pass-through (see
+ * DISSOLVE_MS): the incoming photo fades in over the outgoing
+ * one for ~280ms, then the base flips and the dissolve layer
+ * unmounts. Outside that window there is a single photo, so no
+ * double-exposure can linger.
  */
 export const OPACITY_INCOMING: { values: number[]; times: number[] } = {
   values: [0, 0, 1],
@@ -372,13 +396,22 @@ export interface FlightState {
   flight: FlightPlan | null;
   /** The shot fading out during a flight, or null. */
   outgoing: number | null;
-  /** The scene whose photo the single photo element shows. It is
+  /** The scene whose photo the base photo element shows. It is
       the room the user is standing in (or leaving, during a
       flight). At the pass-through — the deep-zoom peak, the
-      midpoint of the leg — it flips to the incoming shot, so the
-      element shows the next room as it zooms out to reveal it.
-      When a leg completes it is the shot that leg revealed. */
+      midpoint of the leg — the incoming shot first dissolves in
+      over it (see `dissolve`); when the dissolve completes the
+      base flips to the incoming shot, so the element shows the
+      next room as it zooms out to reveal it. When a leg
+      completes it is the shot that leg revealed. */
   photo: number;
+  /** The shot dissolving in at the pass-through, or null when no
+      dissolve is running. While set, the stage renders a second
+      photo layer (this shot) fading in over the base photo; the
+      base flips to it when the dissolve completes (the `cut`
+      action) and this clears. Null outside the dissolve window,
+      so the stage shows a single photo everywhere else. */
+  dissolve: number | null;
 }
 
 export const initialFlightState: FlightState = {
@@ -386,6 +419,7 @@ export const initialFlightState: FlightState = {
   flight: null,
   outgoing: null,
   photo: 0,
+  dissolve: null,
 };
 
 export type FlightAction =
@@ -393,6 +427,7 @@ export type FlightAction =
   | { type: 'back' }
   | { type: 'goTo'; target: number }
   | { type: 'completeLeg' }
+  | { type: 'dissolve'; legIndex: number }
   | { type: 'cut'; legIndex: number }
   | { type: 'jump'; target: number };
 
@@ -444,14 +479,16 @@ export function flightReducer(state: FlightState, action: FlightAction): FlightS
       const flight = state.flight;
       if (!flight) return state;
       if (flight.legIndex < flight.shots.length - 1) {
-        // The leg just revealed its shot: the photo already
-        // flipped to it at the pass-through, so the base takes
-        // over that shot and the next leg starts from it.
+        // The leg just revealed its shot: the base already
+        // flipped to it at the cut (after the dissolve), so the
+        // next leg starts from it. Any dissolve is over by now;
+        // clear it so the next leg starts with a single photo.
         return {
           ...state,
           flight: { ...flight, legIndex: flight.legIndex + 1 },
           outgoing: flight.shots[flight.legIndex],
           photo: flight.shots[flight.legIndex],
+          dissolve: null,
         };
       }
       // Landed: the base is the destination room.
@@ -461,7 +498,20 @@ export function flightReducer(state: FlightState, action: FlightAction): FlightS
         flight: null,
         outgoing: null,
         photo: flight.destination,
+        dissolve: null,
       };
+    }
+    case 'dissolve': {
+      const flight = state.flight;
+      // A stale dissolve timer firing after its leg already
+      // finished must be a no-op — otherwise it would fade a
+      // photo in mid-way through the next leg.
+      if (!flight || flight.legIndex !== action.legIndex) return state;
+      const shot = flight.shots[flight.legIndex];
+      // A same-photo leg (chapter → its room) shows the same
+      // image either way, so there is nothing to dissolve in.
+      if (SCENES[shot].img === SCENES[state.photo].img) return state;
+      return { ...state, dissolve: shot };
     }
     case 'cut': {
       const flight = state.flight;
@@ -470,14 +520,22 @@ export function flightReducer(state: FlightState, action: FlightAction): FlightS
       // mid-way through the next leg.
       if (!flight || flight.legIndex !== action.legIndex) return state;
       const shot = flight.shots[flight.legIndex];
-      // A same-photo leg (chapter → its room) shows the same
-      // image either way, so there is nothing to flip.
+      // The dissolve (if one ran) is over: the base takes over
+      // the incoming shot and the dissolve layer unmounts. A
+      // same-photo leg (chapter → its room) shows the same image
+      // either way, so there is nothing to flip.
       if (SCENES[shot].img === SCENES[state.photo].img) return state;
-      return { ...state, photo: shot };
+      return { ...state, photo: shot, dissolve: null };
     }
     case 'jump': {
       if (!isStop(action.target)) return state;
-      return { current: action.target, flight: null, outgoing: null, photo: action.target };
+      return {
+        current: action.target,
+        flight: null,
+        outgoing: null,
+        photo: action.target,
+        dissolve: null,
+      };
     }
   }
 }
@@ -499,9 +557,13 @@ export interface FlightController {
       the leg — never on the photo — so the re-render that flips
       the source at the peak cannot restart the zoom. */
   scaleKeyframes: DroneScale;
-  /** The scene whose photo the single photo element shows. It
-      flips to the incoming shot at the pass-through. */
+  /** The scene whose photo the base photo element shows. It
+      flips to the incoming shot at the cut, after the dissolve. */
   photo: number;
+  /** The shot dissolving in at the pass-through, or null when no
+      dissolve is running. While set, the stage renders a second
+      photo layer (this shot) fading in over the base photo. */
+  dissolve: number | null;
   /** Fly into the next room (ignored while flying / at the end). */
   advance: () => void;
   /** Fly back to the previous room (ignored while flying / at the tower). */
@@ -548,10 +610,11 @@ export function usePrefersReducedMotion(): boolean {
  * The locked flight, owned by the App: the nav jumps and the stage
  * click/keyboard all drive this one controller. One leg = one async
  * driver (see below): wait for the midpoint, wait for the incoming
- * photo to be decoded, flip the source at the pass-through, wait
- * for the reveal, then complete the leg. The Motion scale animation
- * runs on the same durations, so they stay in step. Reduced motion
- * jumps instantly instead of flying.
+ * photo to be decoded, dissolve the incoming shot in over the
+ * outgoing one, flip the base photo, wait for the reveal, then
+ * complete the leg. The Motion scale animation runs on the same
+ * durations, so they stay in step. Reduced motion jumps instantly
+ * instead of flying.
  */
 export function useFlight(): FlightController {
   const [state, dispatch] = useReducer(flightReducer, initialFlightState);
@@ -585,19 +648,21 @@ export function useFlight(): FlightController {
 
   // The leg driver: one async sequence per leg — wait for the
   // midpoint (the pass-through), wait for the incoming photo to be
-  // decoded, flip the source, wait for the reveal, then complete
-  // the leg. The cut is GATED on the decode: the source never flips
-  // while the incoming photo is still pending, so the stage never
-  // shows a black frame. (The old code flipped the source on a bare
-  // timer at the midpoint, and the pre-decode at leg start was
-  // fire-and-forget — on the user's laptop the living-room photo
-  // was still loading at the swap, so the whole stage went black
-  // for a moment.) The leg extends by however long the decode takes
-  // past the midpoint — normally ~0ms, because the photo was decoded
-  // at mount — so the reveal always starts after the flip, and the
-  // leg always completes after the reveal. The cut and the leg
-  // completion are in one sequence, so the cut can never fire after
-  // the leg already completed (which would leave the photo wrong).
+  // decoded, start the dissolve, wait for it to finish, flip the
+  // base photo (the cut), wait for the rest of the reveal, then
+  // complete the leg. The dissolve is GATED on the decode: it
+  // never starts while the incoming photo is still pending, so the
+  // stage never shows a black frame. (The old code flipped the
+  // source on a bare timer at the midpoint, and the pre-decode at
+  // leg start was fire-and-forget — on the user's laptop the
+  // living-room photo was still loading at the swap, so the whole
+  // stage went black for a moment.) The leg extends by however
+  // long the decode takes past the midpoint — normally ~0ms,
+  // because the photo was decoded at mount — so the reveal always
+  // starts after the dissolve, and the leg always completes after
+  // the reveal. The dissolve, the cut and the leg completion are
+  // in one sequence, so the cut can never fire after the leg
+  // already completed (which would leave the photo wrong).
   useEffect(() => {
     if (!state.flight) return;
     let cancelled = false;
@@ -613,8 +678,11 @@ export function useFlight(): FlightController {
       if (cancelled) return;
       await decoded;
       if (cancelled) return;
+      dispatch({ type: 'dissolve', legIndex });
+      await sleep(DISSOLVE_MS);
+      if (cancelled) return;
       dispatch({ type: 'cut', legIndex });
-      await sleep(ms * (1 - CUT_AT));
+      await sleep(Math.max(0, ms * (1 - CUT_AT) - DISSOLVE_MS));
       if (cancelled) return;
       dispatch({ type: 'completeLeg' });
     };
@@ -691,6 +759,7 @@ export function useFlight(): FlightController {
     legMs,
     scaleKeyframes,
     photo: state.photo,
+    dissolve: state.dissolve,
     advance,
     back,
     goToScene,
